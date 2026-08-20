@@ -586,10 +586,6 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	retriable = req->is_admin && !req_queue->ctrlr->is_failed;
 	retry = error && retriable &&
 	    req->retries < req_queue->ctrlr->retry_count;
-	if (retry)
-		hwq->num_retries++;
-	if (error && req->retries >= req_queue->ctrlr->retry_count && retriable)
-		hwq->num_failures++;
 
 	KASSERT(tr->req, ("there is no request assigned to the tracker\n"));
 	/*
@@ -601,7 +597,8 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 		req->request_upiu.header.task_tag,
 	    ("response task_tag does not match request task_tag\n"));
 
-	if (!retry && req->payload_valid) {
+	/* Make the data from the device visible to the CPU. */
+	if (req->payload_valid) {
 		bus_dmamap_sync(hwq->dma_tag_payload,
 		    tr->payload_dma_map,
 		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
@@ -612,13 +609,24 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	/* Clear the UTRL Completion Notification register */
 	req_queue->qops.clear_cpl_ntf(req_queue->ctrlr, tr);
 
+	/*
+	 * The queue is down during a reset, and the controller would never
+	 * see a retry. Complete the request with its error instead.
+	 */
+	if (hwq->recovery_state != RECOVERY_NONE)
+		retry = false;
+
 	if (retry) {
+		hwq->num_retries++;
 		req->retries++;
 		ufshci_req_queue_submit_tracker(req_queue, tr,
 		    req->data_direction);
 		mtx_unlock(&hwq->qlock);
 		return;
 	}
+
+	if (error && retriable)
+		hwq->num_failures++;
 
 	if (req->payload_valid) {
 		bus_dmamap_unload(hwq->dma_tag_payload,

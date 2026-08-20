@@ -751,10 +751,15 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 		return (false);
 
 	/*
-	 * Clear the interrupt status first. A completion that arrives
-	 * during the scan raises it again, so no event is lost.
+	 * Clear the interrupt status first, so a completion that arrives
+	 * during the scan raises it again. A queue in recovery needs this
+	 * too, or its status would raise the interrupt again at once.
 	 */
 	ufshci_hwq_write_4(hwq, cqisao, cqis, UFSHCIM(UFSHCI_CQIS_REG_TEPS));
+
+	/* The ring pointers are meaningless while the queue is down. */
+	if (hwq->recovery_state != RECOVERY_NONE)
+		return (false);
 
 	cq_tail = ufshci_req_mcq_read_cq_tail(hwq);
 
