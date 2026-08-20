@@ -404,6 +404,12 @@ ufshci_req_mcq_cq_off(uint32_t slot)
 #define UFSHCI_MCQ_RING_OFF_TIMEOUT_US 10000
 
 /*
+ * The SQ event the driver enables. The other events report a fetch, a stop
+ * or a cleanup, and the driver needs no interrupt for those.
+ */
+#define UFSHCI_MCQ_SQ_EVENTS UFSHCIM(UFSHCI_SQIS_REG_CDS)
+
+/*
  * Turn off the SQ, then the CQ it points at. A ring may take the
  * controller a while to stop, so the host must poll each enable bit
  * until it reads 0 (UFSHCI 4.1, sections 5.9.4.1 and 5.9.5.1).
@@ -501,6 +507,10 @@ ufshci_req_mcq_enable_hwq(struct ufshci_controller *ctrlr,
 	hwq->sqisao = sqisao;
 	hwq->cqdao = cqdao;
 	hwq->cqisao = cqisao;
+
+	/* Clear stale SQ events and enable them. */
+	ufshci_hwq_write_4(hwq, sqisao, sqis, UFSHCI_MCQ_SQ_EVENTS);
+	ufshci_hwq_write_4(hwq, sqisao, sqie, UFSHCI_MCQ_SQ_EVENTS);
 
 	/* Clear a stale completion interrupt and enable it. */
 	ufshci_hwq_write_4(hwq, cqisao, cqis, UFSHCIM(UFSHCI_CQIS_REG_TEPS));
@@ -786,6 +796,32 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 		ufshci_req_queue_complete_tracker(done_tr[i]);
 
 	return (ndone != 0);
+}
+
+/* Report the SQ events and clear them. They complete no request. */
+void
+ufshci_req_mcq_clear_sq_events(struct ufshci_req_queue *req_queue)
+{
+	struct ufshci_hw_queue *hwq;
+	uint32_t qid, sqis;
+
+	for (qid = 0; qid < req_queue->num_q; qid++) {
+		hwq = &req_queue->hwq[qid];
+
+		/* A queue that never came up has no register offsets. */
+		if (hwq->sqisao == 0)
+			continue;
+
+		/* SQIS also shows the events that are not enabled. */
+		sqis = ufshci_hwq_read_4(hwq, sqisao, sqis) &
+		    UFSHCI_MCQ_SQ_EVENTS;
+		if (sqis == 0)
+			continue;
+
+		ufshci_printf(hwq->ctrlr,
+		    "queue %u submission queue event 0x%x\n", hwq->id, sqis);
+		ufshci_hwq_write_4(hwq, sqisao, sqis, sqis);
+	}
 }
 
 void

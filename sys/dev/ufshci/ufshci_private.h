@@ -169,6 +169,9 @@ struct ufshci_qops {
  */
 #define UFSHCI_MCQ_TAGS 256
 
+/* How many times one interrupt or one scan task scans the MCQ queues. */
+#define UFSHCI_MCQ_EVENT_SCANS 4
+
 enum ufshci_recovery {
 	RECOVERY_NONE = 0, /* Normal operations */
 	RECOVERY_WAITING,  /* waiting for the reset to complete */
@@ -403,6 +406,7 @@ struct ufshci_controller {
 	struct intr_config_hook config_hook;
 
 	struct task reset_task;
+	struct task mcq_scan_task;
 	struct taskqueue *taskqueue;
 
 	/* For shared legacy interrupt. */
@@ -545,7 +549,7 @@ int ufshci_ctrlr_disable(struct ufshci_controller *ctrlr);
 int ufshci_ctrlr_enable(struct ufshci_controller *ctrlr);
 /* ctrlr defined as void * to allow use with config_intrhook. */
 void ufshci_ctrlr_start_config_hook(void *arg);
-void ufshci_ctrlr_poll(struct ufshci_controller *ctrlr);
+bool ufshci_ctrlr_poll(struct ufshci_controller *ctrlr);
 
 int ufshci_ctrlr_submit_task_mgmt_request(struct ufshci_controller *ctrlr,
     struct ufshci_request *req);
@@ -666,6 +670,7 @@ void ufshci_req_mcq_ring_doorbell(struct ufshci_controller *ctrlr,
 void ufshci_req_mcq_clear_cpl_ntf(struct ufshci_controller *ctrlr,
     struct ufshci_tracker *tr);
 bool ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq);
+void ufshci_req_mcq_clear_sq_events(struct ufshci_req_queue *req_queue);
 
 /* UIC Command */
 int ufshci_uic_power_mode_ready(struct ufshci_controller *ctrlr);
