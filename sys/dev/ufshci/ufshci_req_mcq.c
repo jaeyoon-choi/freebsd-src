@@ -627,6 +627,13 @@ ufshci_req_mcq_enable(struct ufshci_controller *ctrlr,
 		}
 	}
 
+	/*
+	 * Every queue is back, so return the requests that the disable path
+	 * claimed. After a failed enable, the failure path has them.
+	 */
+	for (qid = 0; qid < req_queue->num_q; qid++)
+		ufshci_req_queue_complete_aborted_hwq(&req_queue->hwq[qid]);
+
 	return (0);
 
 fail:
@@ -856,6 +863,21 @@ ufshci_req_mcq_disable(struct ufshci_controller *ctrlr,
 		hwq->recovery_state = RECOVERY_WAITING;
 		TAILQ_FOREACH_SAFE(tr, &hwq->outstanding_tr, tailq, tr_temp) {
 			tr->deadline = SBT_MAX;
+
+			/*
+			 * A failed controller never enables the queues
+			 * again, so the failure path owns the requests.
+			 */
+			if (ctrlr->is_failed)
+				continue;
+
+			/*
+			 * The rings restart from a clean state, so this
+			 * request's completion never comes.
+			 */
+			if (tr->slot_state == UFSHCI_SLOT_STATE_SCHEDULED)
+				tr->slot_state =
+				    UFSHCI_SLOT_STATE_NEED_ERROR_HANDLING;
 		}
 
 		mtx_unlock(&hwq->qlock);
