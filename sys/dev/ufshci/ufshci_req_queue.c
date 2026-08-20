@@ -1110,8 +1110,8 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 	struct ufshci_request *req = tr->req;
 	struct ufshci_hw_queue *hwq;
 	uint64_t ucd_paddr;
+	uint32_t desc_idx;
 	uint16_t request_len, response_off, response_len;
-	uint8_t slot_num = tr->slot_num;
 	int timeout;
 
 	hwq = tr->hwq;
@@ -1136,8 +1136,8 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 
 	if (req_queue->is_task_mgmt) {
 		/* Prepare UTP Task Management Request Descriptor. */
-		ufshci_req_queue_fill_utmr_descriptor(&tr->hwq->utmrd[slot_num],
-		    req);
+		ufshci_req_queue_fill_utmr_descriptor(
+		    &hwq->utmrd[tr->slot_num], req);
 	} else {
 		KASSERT(req->request_size <= UFSHCI_UTP_XFER_REQ_SIZE &&
 		    req->response_size <= UFSHCI_UTP_XFER_RESP_SIZE,
@@ -1160,9 +1160,15 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 		    ufshci_req_queue_prepare_prdt(tr) != 0)
 			return;
 
+		/* MCQ fills the SQ in order. SDB has one entry per slot. */
+		if (req_queue->queue_mode == UFSHCI_Q_MODE_MCQ)
+			desc_idx = hwq->sq_tail;
+		else
+			desc_idx = tr->slot_num;
+
 		/* Prepare UTP Transfer Request Descriptor. */
 		ucd_paddr = tr->ucd_bus_addr;
-		ufshci_req_queue_fill_utr_descriptor(&tr->hwq->utrd[slot_num],
+		ufshci_req_queue_fill_utr_descriptor(&hwq->utrd[desc_idx],
 		    data_direction, ucd_paddr, response_off, response_len,
 		    tr->prdt_off, tr->prdt_entry_cnt,
 		    req->request_upiu.header.ehs_length);

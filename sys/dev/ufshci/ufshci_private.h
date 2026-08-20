@@ -95,6 +95,7 @@ struct ufshci_tracker {
 	struct ufshci_request *req;
 	struct ufshci_req_queue *req_queue;
 	struct ufshci_hw_queue *hwq;
+	/* Index in hwq->act_tr. Doorbell queues also use it as the slot. */
 	uint8_t slot_num;
 	uint8_t task_tag; /* Tag of the request that holds this slot. */
 	enum ufshci_slot_state slot_state;
@@ -664,6 +665,10 @@ void ufshci_req_mcq_disable(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
 int ufshci_req_mcq_alloc_tag(struct ufshci_req_queue *req_queue, uint8_t *tag);
 void ufshci_req_mcq_free_tag(struct ufshci_req_queue *req_queue, uint8_t tag);
+int ufshci_req_mcq_reserve_slot(struct ufshci_hw_queue *hwq,
+    struct ufshci_tracker **tr, bool admin);
+void ufshci_req_mcq_ring_doorbell(struct ufshci_controller *ctrlr,
+    struct ufshci_tracker *tr);
 
 /* UIC Command */
 int ufshci_uic_power_mode_ready(struct ufshci_controller *ctrlr);
