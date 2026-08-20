@@ -32,7 +32,7 @@ ufshci_req_mcq_construct(struct ufshci_controller *ctrlr,
 	size_t alloc_size;
 	uint32_t num_q, qid, i;
 	uint8_t qcfgptr;
-	int cpu, error;
+	int cpu, error, n;
 
 	KASSERT(!is_task_mgmt,
 	    ("Task management requests support only the single doorbell"));
@@ -50,6 +50,11 @@ ufshci_req_mcq_construct(struct ufshci_controller *ctrlr,
 	req_queue->num_trackers = num_entries - 1;
 	/* Queue 0 is the admin queue. The I/O queues follow it. */
 	num_q = ctrlr->num_io_queues + 1;
+
+	/* CPU ids can have gaps, so share the queues out by position. */
+	n = 0;
+	CPU_FOREACH(cpu)
+		ctrlr->cpu_ioq[cpu] = n++ * ctrlr->num_io_queues / mp_ncpus;
 
 	req_queue->hwq = malloc(sizeof(struct ufshci_hw_queue) * num_q,
 	    M_UFSHCI, M_ZERO | M_NOWAIT);
@@ -83,7 +88,7 @@ ufshci_req_mcq_construct(struct ufshci_controller *ctrlr,
 		hwq->cpu = CPU_FIRST();
 		if (qid != UFSHCI_MCQ_ADMIN_Q) {
 			CPU_FOREACH(cpu) {
-				if (UFSHCI_QP(ctrlr, cpu) == qid - 1) {
+				if (ctrlr->cpu_ioq[cpu] == qid - 1) {
 					hwq->cpu = cpu;
 					break;
 				}

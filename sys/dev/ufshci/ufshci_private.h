@@ -158,14 +158,6 @@ struct ufshci_qops {
 #define UFSHCI_MCQ_ADMIN_Q 0 /* Queue id of the MCQ admin queue */
 
 /*
- * Map a CPU to an I/O queue. CPU ids can be sparse, so scale by
- * mp_maxid, the highest CPU id, to keep the result inside the queue
- * array.
- */
-#define UFSHCI_QP(ctrlr, cpu_id) \
-	((cpu_id) * (ctrlr)->num_io_queues / (mp_maxid + 1))
-
-/*
  * Ring entries per MCQ hardware queue. One entry stays empty to tell a full
  * ring from an empty one, so a queue holds 64 requests.
  */
@@ -424,6 +416,8 @@ struct ufshci_controller {
 	uint32_t enable_aborts;
 
 	uint32_t num_io_queues;
+	/* The MCQ I/O queue of each CPU, counted from 0. */
+	uint8_t cpu_ioq[MAXCPU];
 	uint32_t max_hw_pend_io;
 
 	/* Maximum logical unit number */

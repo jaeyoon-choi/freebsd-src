@@ -10,6 +10,7 @@
 #include <sys/conf.h>
 #include <sys/domainset.h>
 #include <sys/module.h>
+#include <sys/proc.h>
 
 #include <cam/scsi/scsi_all.h>
 
@@ -1298,15 +1299,29 @@ ufshci_req_queue_submit_queued(struct ufshci_hw_queue *hwq)
 	}
 }
 
-/*
- * Pick the hardware queue that carries this request.
- * TODO: MCQs should use a separate Admin queue.
- */
+/* Pick the hardware queue that carries this request. */
 static struct ufshci_hw_queue *
 ufshci_req_queue_select_hwq(struct ufshci_req_queue *req_queue,
-    struct ufshci_request *req __unused)
+    struct ufshci_request *req)
 {
-	return (req_queue->qops.get_hw_queue(req_queue, UFSHCI_SDB_Q));
+	struct ufshci_controller *ctrlr = req_queue->ctrlr;
+	uint32_t qid;
+
+	if (req_queue->queue_mode != UFSHCI_Q_MODE_MCQ) {
+		qid = UFSHCI_SDB_Q;
+	} else if (req->is_admin) {
+		/* Admin requests own queue 0. */
+		qid = UFSHCI_MCQ_ADMIN_Q;
+	} else {
+		/*
+		 * Spread the I/O requests over the queues by CPU. One
+		 * queue has room for every request that CAM sends, so
+		 * the driver never needs to try another one.
+		 */
+		qid = 1 + ctrlr->cpu_ioq[curcpu];
+	}
+
+	return (req_queue->qops.get_hw_queue(req_queue, qid));
 }
 
 int
