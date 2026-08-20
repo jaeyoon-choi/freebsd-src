@@ -12,6 +12,8 @@
 #include "ufshci_private.h"
 #include "ufshci_reg.h"
 
+static void ufshci_ctrlr_mcq_scan_task(void *arg, int pending);
+
 void
 ufshci_ctrlr_fail(struct ufshci_controller *ctrlr)
 {
@@ -330,6 +332,10 @@ ufshci_ctrlr_enable(struct ufshci_controller *ctrlr)
 	ie |= UFSHCIM(UFSHCI_IE_REG_HCFEE);  /* Host Ctrlr Fatal Error */
 	ie |= UFSHCIM(UFSHCI_IE_REG_SBFEE);  /* System Bus Fatal Error */
 	ie |= UFSHCIM(UFSHCI_IE_REG_CEFEE);  /* Crypto Engine Fatal Error */
+	if (ctrlr->enable_mcq) {
+		ie |= UFSHCIM(UFSHCI_IE_REG_SQEE); /* MCQ SQ Event */
+		ie |= UFSHCIM(UFSHCI_IE_REG_CQEE); /* MCQ CQ Event */
+	}
 	ufshci_mmio_write_4(ctrlr, ie, ie);
 
 	/* TODO: Initialize interrupt Aggregation Control Register (UTRIACR) */
@@ -524,6 +530,7 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	taskqueue_start_threads(&ctrlr->taskqueue, 1, PI_DISK, "ufshci taskq");
 
 	TASK_INIT(&ctrlr->reset_task, 0, ufshci_ctrlr_reset_task, ctrlr);
+	TASK_INIT(&ctrlr->mcq_scan_task, 0, ufshci_ctrlr_mcq_scan_task, ctrlr);
 
 	error = ufshci_ioctl_construct(ctrlr, dev);
 	if (error)
@@ -544,7 +551,8 @@ ufshci_ctrlr_destruct(struct ufshci_controller *ctrlr, device_t dev)
 
 	/*
 	 * Tear the interrupt down first, so the handler cannot touch a
-	 * queue while it is being freed.
+	 * queue while it is being freed, or start a scan task after the
+	 * taskqueue is gone.
 	 */
 	if (ctrlr->tag)
 		bus_teardown_intr(ctrlr->dev, ctrlr->res, ctrlr->tag);
@@ -561,9 +569,9 @@ ufshci_ctrlr_destruct(struct ufshci_controller *ctrlr, device_t dev)
 	ufshci_req_queue_stop_watchdog(&ctrlr->transfer_req_queue);
 
 	/*
-	 * Free the taskqueue next, which waits for a reset already
-	 * running. Only then destroy the queues, because that running
-	 * reset walks them.
+	 * Free the taskqueue next, which waits for a reset or an MCQ scan
+	 * already running. Only then destroy the queues, because both walk
+	 * them.
 	 */
 	if (ctrlr->taskqueue != NULL) {
 		taskqueue_free(ctrlr->taskqueue);
@@ -671,12 +679,16 @@ ufshci_ctrlr_start_config_hook(void *arg)
 }
 
 /*
- * Poll all the queues enabled on the device for completion.
+ * Poll all the queues enabled on the device for completion. Return true
+ * when MCQ events are still set at the end. The controller may not raise
+ * another interrupt for those, so an interrupt handler must arrange one
+ * more call. A caller that polls in a loop can ignore the result.
  */
-void
+bool
 ufshci_ctrlr_poll(struct ufshci_controller *ctrlr)
 {
-	uint32_t is;
+	uint32_t i, is, mcq_events;
+	bool progress = false;
 
 	is = ufshci_mmio_read_4(ctrlr, is);
 
@@ -753,12 +765,40 @@ ufshci_ctrlr_poll(struct ufshci_controller *ctrlr)
 		ufshci_req_queue_process_completions(
 		    &ctrlr->transfer_req_queue);
 	}
-	/* MCQ CQ Event Status */
-	if (is & UFSHCIM(UFSHCI_IS_REG_CQES)) {
-		/* TODO: We need to process completion Queue Pairs */
-		ufshci_printf(ctrlr, "MCQ completion not yet implemented\n");
-		ufshci_mmio_write_4(ctrlr, is, UFSHCIM(UFSHCI_IS_REG_CQES));
+	/*
+	 * MCQ SQ and CQ Event Status. These bits mirror the queue level
+	 * status bits. Write them back before the scan, which clears them
+	 * on a controller that implements them as write-one-to-clear and
+	 * does nothing where they are read-only. The scan clears the
+	 * queue level bits, which is what lets a later event raise the
+	 * interrupt again.
+	 *
+	 * A queue the scan already passed can set its bit again before a
+	 * later queue clears its own. The mirror then never drops to zero,
+	 * and an edge-triggered interrupt such as MSI does not fire again.
+	 * Read IS again and rescan while the bits stay set. A busy device
+	 * can keep them set for a long time, so the bound limits how long
+	 * one call runs.
+	 */
+	for (i = 0; i < UFSHCI_MCQ_EVENT_SCANS; i++) {
+		mcq_events = is & (UFSHCIM(UFSHCI_IS_REG_SQES) |
+		    UFSHCIM(UFSHCI_IS_REG_CQES));
+		if (mcq_events == 0)
+			break;
+		ufshci_mmio_write_4(ctrlr, is, mcq_events);
+		progress |= ufshci_req_queue_process_completions(
+		    &ctrlr->transfer_req_queue);
+		is = ufshci_mmio_read_4(ctrlr, is);
 	}
+
+	/*
+	 * If the bits stay set but no scan completed a request, another
+	 * scan does not help. The controller is broken or gone, or a reset
+	 * owns the queues. Leave that to the watchdog and the reset, so
+	 * the caller cannot repeat this forever.
+	 */
+	return (progress && (is & (UFSHCIM(UFSHCI_IS_REG_SQES) |
+	    UFSHCIM(UFSHCI_IS_REG_CQES))) != 0);
 }
 
 /*
@@ -771,7 +811,24 @@ ufshci_ctrlr_shared_handler(void *arg)
 {
 	struct ufshci_controller *ctrlr = arg;
 
-	ufshci_ctrlr_poll(ctrlr);
+	/* No interrupt may follow for the events left, so go on in a task. */
+	if (ufshci_ctrlr_poll(ctrlr))
+		taskqueue_enqueue(ctrlr->taskqueue, &ctrlr->mcq_scan_task);
+}
+
+/*
+ * Finish the MCQ scan that the interrupt handler had to stop. Once the
+ * event bits drop, the next event raises an interrupt again and the task
+ * is done. Until then it queues itself again rather than loop, so a reset
+ * waiting on the same single-threaded taskqueue gets its turn.
+ */
+static void
+ufshci_ctrlr_mcq_scan_task(void *arg, int pending)
+{
+	struct ufshci_controller *ctrlr = arg;
+
+	if (ufshci_ctrlr_poll(ctrlr))
+		taskqueue_enqueue(ctrlr->taskqueue, &ctrlr->mcq_scan_task);
 }
 
 void

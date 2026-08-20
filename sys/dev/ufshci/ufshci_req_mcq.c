@@ -363,6 +363,14 @@ ufshci_req_mcq_cq_off(uint32_t slot)
 #define UFSHCI_MCQ_RING_OFF_TIMEOUT_US 10000
 
 /*
+ * The SQ events the driver enables. The head entry fetch event fires on
+ * every fetch, so it stays off.
+ */
+#define UFSHCI_MCQ_SQ_EVENTS                                           \
+	(UFSHCIM(UFSHCI_SQIS_REG_SSS) | UFSHCIM(UFSHCI_SQIS_REG_SCS) | \
+	    UFSHCIM(UFSHCI_SQIS_REG_CDS))
+
+/*
  * Turn off the SQ, then the CQ it points at. A ring may take the
  * controller a while to stop, so the host must poll each enable bit
  * until it reads 0 (UFSHCI 4.1, sections 5.9.4.1 and 5.9.5.1).
@@ -460,6 +468,10 @@ ufshci_req_mcq_enable_hwq(struct ufshci_controller *ctrlr,
 	hwq->sqisao = sqisao;
 	hwq->cqdao = cqdao;
 	hwq->cqisao = cqisao;
+
+	/* Clear stale SQ events and enable them. */
+	ufshci_hwq_write_4(hwq, sqisao, sqis, UFSHCI_MCQ_SQ_EVENTS);
+	ufshci_hwq_write_4(hwq, sqisao, sqie, UFSHCI_MCQ_SQ_EVENTS);
 
 	/* Clear a stale completion interrupt and enable it. */
 	ufshci_hwq_write_4(hwq, cqisao, cqis, UFSHCIM(UFSHCI_CQIS_REG_TEPS));
@@ -672,7 +684,7 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 	struct ufshci_completion_queue_entry *cqe;
 	struct ufshci_tracker *tr;
 	struct ufshci_tracker *done_tr[UFSHCI_MCQ_ENTRIES];
-	uint32_t cq_tail, ndone, i;
+	uint32_t cq_tail, sqis, ndone, i;
 	bool completed;
 
 	mtx_assert(&hwq->recovery_lock, MA_OWNED);
@@ -692,6 +704,18 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 	 * during the scan raises it again, so no event is lost.
 	 */
 	ufshci_hwq_write_4(hwq, cqisao, cqis, UFSHCIM(UFSHCI_CQIS_REG_TEPS));
+
+	/*
+	 * An SQ event completes nothing. Clear it so it cannot keep the
+	 * controller level status asserted, and report it. SQIS also
+	 * shows the events that are not enabled, so skip those.
+	 */
+	sqis = ufshci_hwq_read_4(hwq, sqisao, sqis);
+	if (sqis & UFSHCI_MCQ_SQ_EVENTS) {
+		ufshci_printf(ctrlr,
+		    "queue %u submission queue event 0x%x\n", hwq->id, sqis);
+		ufshci_hwq_write_4(hwq, sqisao, sqis, sqis);
+	}
 
 	cq_tail = ufshci_req_mcq_read_cq_tail(hwq);
 
