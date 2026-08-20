@@ -502,6 +502,18 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	if (error)
 		return (error);
 
+	if (ctrlr->enable_mcq) {
+		uint32_t max_io_queues;
+
+		/* One controller queue belongs to the admin path. */
+		max_io_queues = min(mcq_maxq, UFSHCI_MCQ_MAX_QUEUES) - 1;
+		ctrlr->num_io_queues = min(ctrlr->num_io_queues,
+		    max_io_queues);
+	} else {
+		/* The single doorbell mode drives one I/O queue. */
+		ctrlr->num_io_queues = 1;
+	}
+
 	/* Read the UECPA register to clear */
 	ufshci_mmio_read_4(ctrlr, uecpa);
 
@@ -797,11 +809,7 @@ ufshci_ctrlr_poll(struct ufshci_controller *ctrlr)
 	    UFSHCIM(UFSHCI_IS_REG_CQES))) != 0);
 }
 
-/*
- * Poll the single-vector interrupt case: num_io_queues will be 1 and
- * there's only a single vector. While we're polling, we mask further
- * interrupts in the controller.
- */
+/* The interrupt handler. All queues share one interrupt vector. */
 void
 ufshci_ctrlr_shared_handler(void *arg)
 {

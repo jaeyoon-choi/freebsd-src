@@ -163,6 +163,9 @@ struct ufshci_qops {
  */
 #define UFSHCI_MCQ_ENTRIES 65
 
+/* The specification reserves the MAXQ values for more queues than this. */
+#define UFSHCI_MCQ_MAX_QUEUES 32
+
 /*
  * The task tag is 8 bits wide. The admin queue uses its slot numbers as
  * tags, and the I/O queues share the tags above those.
