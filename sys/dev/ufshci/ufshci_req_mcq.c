@@ -461,6 +461,17 @@ ufshci_req_mcq_enable_hwq(struct ufshci_controller *ctrlr,
 	hwq->cqdao = cqdao;
 	hwq->cqisao = cqisao;
 
+	/*
+	 * Clear stale SQ events and enable them. The head entry fetch
+	 * event fires on every fetch, so leave it off.
+	 */
+	ufshci_hwq_write_4(hwq, sqisao, sqis,
+	    UFSHCIM(UFSHCI_SQIS_REG_SSS) | UFSHCIM(UFSHCI_SQIS_REG_SCS) |
+		UFSHCIM(UFSHCI_SQIS_REG_CDS));
+	ufshci_hwq_write_4(hwq, sqisao, sqie,
+	    UFSHCIM(UFSHCI_SQIS_REG_SSS) | UFSHCIM(UFSHCI_SQIS_REG_SCS) |
+		UFSHCIM(UFSHCI_SQIS_REG_CDS));
+
 	/* Clear a stale completion interrupt and enable it. */
 	ufshci_hwq_write_4(hwq, cqisao, cqis, UFSHCIM(UFSHCI_CQIS_REG_TEPS));
 	ufshci_hwq_write_4(hwq, cqisao, cqie, UFSHCIM(UFSHCI_CQIE_REG_TEPE));
@@ -648,7 +659,7 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 	struct ufshci_completion_queue_entry *cqe;
 	struct ufshci_tracker *tr;
 	struct ufshci_tracker *done_tr[UFSHCI_MCQ_ENTRIES];
-	uint32_t cq_tail, ndone, i;
+	uint32_t cq_tail, sqis, ndone, i;
 	bool completed;
 
 	mtx_assert(&hwq->recovery_lock, MA_OWNED);
@@ -668,6 +679,17 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 	 * during the scan raises it again, so no event is lost.
 	 */
 	ufshci_hwq_write_4(hwq, cqisao, cqis, UFSHCIM(UFSHCI_CQIS_REG_TEPS));
+
+	/*
+	 * An SQ event completes nothing. Clear it so it cannot keep the
+	 * controller level status asserted, and report it.
+	 */
+	sqis = ufshci_hwq_read_4(hwq, sqisao, sqis);
+	if (sqis != 0) {
+		ufshci_printf(ctrlr,
+		    "queue %u submission queue event 0x%x\n", hwq->id, sqis);
+		ufshci_hwq_write_4(hwq, sqisao, sqis, sqis);
+	}
 
 	/*
 	 * The tail must be a slot inside the ring. A value the loop
