@@ -80,6 +80,8 @@ ufshci_ctrlr_reinit_after_max_gear_switch(struct ufshci_controller *ctrlr)
 static void
 ufshci_ctrlr_start(struct ufshci_controller *ctrlr, bool resetting)
 {
+	uint32_t depth;
+
 	TSENTER();
 
 	/*
@@ -159,6 +161,14 @@ ufshci_ctrlr_start(struct ufshci_controller *ctrlr, bool resetting)
 		ufshci_ctrlr_fail(ctrlr);
 		return;
 	}
+
+	/*
+	 * The queue depth of the device bounds what CAM may send. A depth of
+	 * 0 means per-LU queueing, which this does not cover.
+	 */
+	depth = ctrlr->ufs_dev.dev_desc.bQueueDepth;
+	if (ctrlr->enable_mcq && depth != 0)
+		ctrlr->max_hw_pend_io = min(ctrlr->max_hw_pend_io, depth);
 
 	if (ufshci_dev_config_write_booster(ctrlr)) {
 		ufshci_ctrlr_fail(ctrlr);
@@ -412,12 +422,49 @@ ufshci_ctrlr_reset_task(void *arg, int pending)
 	ufshci_ctrlr_start(ctrlr, true);
 }
 
+/* Select the MCQ or the single doorbell queue type in CONFIG.QT. */
+static void
+ufshci_ctrlr_select_mcq(struct ufshci_controller *ctrlr, bool mcq)
+{
+	uint32_t config;
+
+	config = ufshci_mmio_read_4(ctrlr, config);
+	if (mcq)
+		config |= UFSHCIM(UFSHCI_CONFIG_REG_QT);
+	else
+		config &= ~UFSHCIM(UFSHCI_CONFIG_REG_QT);
+	ufshci_mmio_write_4(ctrlr, config, config);
+}
+
+/*
+ * Size the queues and find their registers. This prints what is wrong when
+ * it fails, and the caller may then use the single doorbell.
+ */
+static int
+ufshci_ctrlr_setup_mcq(struct ufshci_controller *ctrlr)
+{
+	uint32_t num_q;
+
+	/* MAXQ is a 0's based value. */
+	num_q = UFSHCIV(UFSHCI_MCQCAP_REG_MAXQ, ctrlr->mcqcap) + 1;
+	num_q = min(num_q, UFSHCI_MCQ_MAX_QUEUES);
+
+	/* MCQ needs the admin queue and at least one I/O queue. */
+	if (num_q < 2) {
+		ufshci_printf(ctrlr, "MCQ supports only one queue\n");
+		return (ENXIO);
+	}
+	ctrlr->num_io_queues = min(ctrlr->num_io_queues, num_q - 1);
+
+	ufshci_ctrlr_select_mcq(ctrlr, true);
+	return (ufshci_req_mcq_setup_layout(ctrlr, ctrlr->num_io_queues + 1));
+}
+
 int
 ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 {
 	uint32_t ver, cap, ahit;
 	uint32_t timeout_period, retry_count;
-	uint32_t mcq_maxq = 0;
 	int use_mcq;
 	int error;
 
@@ -473,10 +520,10 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	}
 
 	/*
-	 * MCQ is opt-in, since QEMU has the only MCQ controller tested so
-	 * far. Without the single doorbell, MCQ is the only mode left.
+	 * Use MCQ when the controller supports it. The tunable can select the
+	 * single doorbell instead, when the controller has one.
 	 */
-	use_mcq = 0;
+	use_mcq = 1;
 	TUNABLE_INT_FETCH("hw.ufshci.use_mcq", &use_mcq);
 	ctrlr->enable_mcq = (ctrlr->is_mcq_supported && use_mcq != 0) ||
 	    !ctrlr->is_single_db_supported;
@@ -484,26 +531,6 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	/* MCQCAP is defined only on a controller that reports MCQ. */
 	if (ctrlr->is_mcq_supported)
 		ctrlr->mcqcap = ufshci_mmio_read_4(ctrlr, mcqcap);
-
-	if (ctrlr->enable_mcq) {
-		uint32_t mcqcap = ctrlr->mcqcap;
-
-		/* MAXQ is a 0's based value. */
-		mcq_maxq = UFSHCIV(UFSHCI_MCQCAP_REG_MAXQ, mcqcap) + 1;
-
-		/* MCQ needs the admin queue and at least one I/O queue. */
-		if (mcq_maxq < 2) {
-			if (!ctrlr->is_single_db_supported) {
-				ufshci_printf(ctrlr,
-				    "MCQ supports only one queue\n");
-				return (ENXIO);
-			}
-			ufshci_printf(ctrlr,
-			    "MCQ supports only one queue, "
-			    "using the single doorbell\n");
-			ctrlr->enable_mcq = false;
-		}
-	}
 
 	/*
 	 * The maximum transfer size supported by UFSHCI spec is 65535 * 256 KiB
@@ -537,16 +564,27 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	if (error)
 		return (error);
 
-	if (ctrlr->enable_mcq) {
-		uint32_t max_io_queues;
+	/* A reset may clear the MCQ registers, so set them up after it. */
+	if (ctrlr->enable_mcq && ufshci_ctrlr_setup_mcq(ctrlr) != 0) {
+		if (!ctrlr->is_single_db_supported)
+			return (ENXIO);
+		ufshci_printf(ctrlr,
+		    "MCQ setup failed, using the single doorbell\n");
+		ctrlr->enable_mcq = false;
 
-		/* One controller queue belongs to the admin path. */
-		max_io_queues = min(mcq_maxq, UFSHCI_MCQ_MAX_QUEUES) - 1;
-		ctrlr->num_io_queues = min(ctrlr->num_io_queues,
-		    max_io_queues);
-	} else {
+		/* The reset enabled the MCQ interrupts, so redo it. */
+		error = ufshci_ctrlr_hw_reset(ctrlr);
+		if (error)
+			return (error);
+	}
+
+	if (!ctrlr->enable_mcq) {
 		/* The single doorbell mode drives one I/O queue. */
 		ctrlr->num_io_queues = 1;
+
+		/* A reset need not clear CONFIG.QT, so leave MCQ here. */
+		if (ctrlr->is_mcq_supported)
+			ufshci_ctrlr_select_mcq(ctrlr, false);
 	}
 
 	/* Read the UECPA register to clear */
@@ -561,17 +599,25 @@ ufshci_ctrlr_construct(struct ufshci_controller *ctrlr, device_t dev)
 	if (error)
 		return (error);
 
+	if (ctrlr->enable_mcq)
+		ufshci_printf(ctrlr, "MCQ enabled with %u I/O queues\n",
+		    ctrlr->num_io_queues);
+	else
+		ufshci_printf(ctrlr, "Single doorbell mode enabled\n");
+
 	/* Allocate and initialize UTP Transfer Request List or SQ/CQ. */
 	error = ufshci_utr_req_queue_construct(ctrlr);
 	if (error)
 		return (error);
 
 	/*
-	 * The reserve step keeps the last slot for admin requests, so a
-	 * reset's bring-up command always has somewhere to land. CAM
-	 * gets the rest.
+	 * CAM may fill one queue. More queues do not raise the count, as all
+	 * the I/O may go to one of them. The single doorbell keeps one slot
+	 * back for admin requests.
 	 */
-	ctrlr->max_hw_pend_io = ctrlr->transfer_req_queue.num_entries - 1;
+	ctrlr->max_hw_pend_io = ctrlr->transfer_req_queue.num_trackers;
+	if (!ctrlr->enable_mcq)
+		ctrlr->max_hw_pend_io--;
 
 	/* Create a thread for the taskqueue. */
 	ctrlr->taskqueue = taskqueue_create("ufshci_taskq", M_WAITOK,
@@ -629,6 +675,10 @@ ufshci_ctrlr_destruct(struct ufshci_controller *ctrlr, device_t dev)
 
 	/* Quiet the hardware, so no DMA or interrupt outlives the queues. */
 	ufshci_ctrlr_disable(ctrlr);
+
+	/* Leave MCQ, as an older driver expects the single doorbell. */
+	if (ctrlr->enable_mcq)
+		ufshci_ctrlr_select_mcq(ctrlr, false);
 
 	/* Release resources */
 	ufshci_utmr_req_queue_destroy(ctrlr);
