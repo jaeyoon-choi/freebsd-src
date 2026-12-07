@@ -468,7 +468,7 @@ _Static_assert(__offsetof(struct ufshci_registers, mcqconfig) == 0x380,
 #define UFSHCI_UICCMDARG3_REG_ARG3_MASK	 (0xFFFFFFFF)
 
 /* Helper macro to combine *_MASK and *_SHIFT defines */
-#define UFSHCIM(name) (name##_MASK << name##_SHIFT)
+#define UFSHCIM(name) ((uint32_t)name##_MASK << name##_SHIFT)
 
 /* Helper macro to extract value from x */
 #define UFSHCIV(name, x) (((x) >> name##_SHIFT) & name##_MASK)
