@@ -314,7 +314,7 @@ _Static_assert(__offsetof(struct ufshci_registers, mcqconfig) == 0x380,
  * Host UIC Error Code PHY Adapter Layer
  */
 #define UFSHCI_UECPA_REG_EC_SHIFT  (0)
-#define UFSHCI_UECPA_REG_EC_MASK   (0xF)
+#define UFSHCI_UECPA_REG_EC_MASK   (0x1F)
 #define UFSHCI_UECPA_REG_ERR_SHIFT (31)
 #define UFSHCI_UECPA_REG_ERR_MASK  (0x1)
 
