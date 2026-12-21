@@ -317,6 +317,30 @@ ufshci_dev_init_unipro(struct ufshci_controller *ctrlr)
 	return (0);
 }
 
+/*
+ * The first power mode change after a host controller reset can fail with
+ * PWR_FATAL_ERROR on Intel Wildcat Lake, and the same request then succeeds.
+ */
+static int
+ufshci_dev_change_power_mode(struct ufshci_controller *ctrlr, uint32_t mode)
+{
+	int attempt;
+
+	for (attempt = 1;; attempt++) {
+		if (ufshci_uic_send_dme_set(ctrlr, PA_PWRMode, mode))
+			return (ENXIO);
+		if (ufshci_uic_power_mode_ready(ctrlr) == 0)
+			return (0);
+		if (attempt == UFSHCI_MAX_POWER_MODE_CHANGE_ATTEMPTS)
+			break;
+		ufshci_printf(ctrlr, "Retrying the power mode change\n");
+		pause_sbt("ufshci", mstosbt(10), 0, C_PREL(1));
+	}
+
+	ufshci_reg_dump(ctrlr);
+	return (ENXIO);
+}
+
 int
 ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr)
 {
@@ -357,15 +381,9 @@ ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr)
 		if (ufshci_uic_send_dme_get(ctrlr, PA_PWRMode,
 			&ctrlr->tx_rx_power_mode))
 			return (ENXIO);
-		if (ufshci_uic_send_dme_set(ctrlr, PA_PWRMode,
+		if (ufshci_dev_change_power_mode(ctrlr,
 			ctrlr->tx_rx_power_mode))
 			return (ENXIO);
-
-		/* Wait for power mode changed. */
-		if (ufshci_uic_power_mode_ready(ctrlr)) {
-			ufshci_reg_dump(ctrlr);
-			return (ENXIO);
-		}
 	}
 
 	/* Set HS-GEAR to max gear */
@@ -425,14 +443,8 @@ ufshci_dev_init_uic_power_mode(struct ufshci_controller *ctrlr)
 
 	/* Set TX/RX PWRMode */
 	ctrlr->tx_rx_power_mode = (fast_mode << rx_bit_shift) | fast_mode;
-	if (ufshci_uic_send_dme_set(ctrlr, PA_PWRMode, ctrlr->tx_rx_power_mode))
+	if (ufshci_dev_change_power_mode(ctrlr, ctrlr->tx_rx_power_mode))
 		return (ENXIO);
-
-	/* Wait for power mode changed. */
-	if (ufshci_uic_power_mode_ready(ctrlr)) {
-		ufshci_reg_dump(ctrlr);
-		return (ENXIO);
-	}
 
 	if (ctrlr->quirks & UFSHCI_QUIRK_WAIT_AFTER_POWER_MODE_CHANGE) {
 		/*

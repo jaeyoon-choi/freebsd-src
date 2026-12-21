@@ -50,6 +50,8 @@ MALLOC_DECLARE(M_UFSHCI);
 /* A device that is still powering on does not answer the first one. */
 #define UFSHCI_MAX_LINK_STARTUP_ATTEMPTS (3)
 
+#define UFSHCI_MAX_POWER_MODE_CHANGE_ATTEMPTS (3)
+
 #define UFSHCI_UTR_ENTRIES	      (32)
 #define UFSHCI_UTRM_ENTRIES	      (8)
 
