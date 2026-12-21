@@ -65,6 +65,8 @@ static struct _pcsid {
 	{ 0x54ff8086, "Intel Alder Lake-N UFS Host Controller",
 	    UFSHCI_REF_CLK_19_2MHz, UFSHCI_HS_SERIES_B,
 	    UFSHCI_QUIRK_BROKEN_AUTO_HIBERNATE },
+	{ 0x4d478086, "Intel Wildcat Lake UFS Host Controller",
+	    UFSHCI_REF_CLK_38_4MHz, UFSHCI_HS_SERIES_B, 0 },
 	{ 0x00000000, NULL, 0, 0, 0 } };
 
 static int
