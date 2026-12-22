@@ -33,7 +33,6 @@
 #define	UFS_POWER_MODE_ACTIVE	0x11
 #define	UFS_PURGE_FAILED	0x05	/* bPurgeStatus, general failure */
 
-#define	UFS_NUM_WLU		4
 #define	UFS_NO_HIGH_PRIORITY	0x7f
 #define	UFS_QUEUE_DEPTH		64
 #define	UFS_RTT_CAP		32	/* as in CAP.NORTT */

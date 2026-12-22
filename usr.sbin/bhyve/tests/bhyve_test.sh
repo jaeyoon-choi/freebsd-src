@@ -75,7 +75,8 @@ check_o_list_body()
 
 	# Check the base schema, a linker-set extension,
 	# and an option-set inheritance
-	for option in memory.size pci.B.S.F.maxq pci.B.S.F.path; do
+	for option in memory.size pci.B.S.F.maxq pci.B.S.F.path \
+	    pci.B.S.F.lun.N.path pci.B.S.F.lun.N.ro; do
 		atf_check grep -Fxq "${option}" options
 	done
 

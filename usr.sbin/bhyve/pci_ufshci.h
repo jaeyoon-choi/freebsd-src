@@ -18,6 +18,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <cam/scsi/scsi_all.h>
+#include <cam/scsi/scsi_da.h>
 #include <dev/ufshci/ufshci.h>
 
 #include "block_if.h"
@@ -25,6 +27,7 @@
 #define	UFSHCI_NUTRS		32
 #define	UFSHCI_NUTMRS		8
 #define	UFS_MAX_LU		8
+#define	UFS_NUM_WLU		4
 #define	UFS_BLOCK_SIZE		4096
 #define	UFS_UPIU_SIZE		32	/* a UPIU without a data segment */
 
@@ -40,6 +43,7 @@
 /* The IDN of qTimestamp, UFS 4.1.  Not in ufshci.h. */
 #define	UFS_IDN_TIMESTAMP	0x30
 
+struct pci_devinst;
 struct pci_ufshci_softc;
 
 struct ufs_lu_info {
@@ -49,11 +53,40 @@ struct ufs_lu_info {
 	uint64_t	blocks;		/* of UFS_BLOCK_SIZE bytes */
 };
 
+/* The mode pages of an LU, in the order in which MODE SENSE returns them */
+struct ufs_mode_pages {
+	struct scsi_da_rw_recovery_page	rw_recovery;
+	struct scsi_caching_page	caching;
+	struct scsi_control_page	control;
+};
+
+/* An LU that is present, or a well-known LU */
+struct ufs_lu {
+	uint8_t			lun;	/* as in a UPIU */
+	uint8_t			kind;	/* UFS_LU_* of the SCSI layer */
+	/* NULL for a well-known LU */
+	const struct ufs_lu_info *info;
+	struct blockif_ctxt	*bc;
+
+	/*
+	 * Protects the rest.  Taken after the device lock, never held while
+	 * the controller or block_if is called.
+	 */
+	pthread_mutex_t		mtx;
+	bool			ua;	/* power on or reset not reported */
+	struct ufs_mode_pages	mode;
+	struct ufs_mode_pages	mode_saved;
+};
+
 struct ufs_dev {
 	struct pci_ufshci_softc	*sc;
 	/* These two do not change after the guest starts. */
 	struct ufs_lu_info	lus[UFS_MAX_LU];
 	char			serial[UFS_SERIAL_LEN + 1];
+
+	/* A unit is valid only when its LU is present. */
+	struct ufs_lu		units[UFS_MAX_LU];
+	struct ufs_lu		wlus[UFS_NUM_WLU];
 
 	/* Protects the rest, never held while the controller is called. */
 	pthread_mutex_t		mtx;
@@ -101,7 +134,10 @@ struct ufs_task {
 	bool		prdt_2dw;	/* CONFIG.2DWPRDTEN of the request */
 };
 
-/* Device layer, called by the controller.  The nvlist must have "ser". */
+/*
+ * Device layer, called by the controller.  The nvlist must have "ser".
+ * ufs_dev_create() prints why it fails and sets errno.
+ */
 struct ufs_dev *ufs_dev_create(struct pci_ufshci_softc *, nvlist_t *);
 void	ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
 
@@ -110,6 +146,7 @@ void	ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
  * may use the task for a new request before ufshci_task_done() returns.
  */
 void	ufshci_task_done(struct pci_ufshci_softc *, struct ufs_task *);
+struct pci_devinst *ufshci_devinst(struct pci_ufshci_softc *);
 /*
  * These two walk the data buffer of the task from its start and share the
  * position.  Only one thread at a time may call them for a task.  After an
@@ -134,11 +171,14 @@ enum ufs_xfer ufshci_task_copy(struct pci_ufshci_softc *, struct ufs_task *,
 /*
  * Query and SCSI, called by the device layer.  ufs_query_exec() only fills in
  * the response.  ufs_scsi_submit() completes the task itself, maybe before it
- * returns.
+ * returns.  ufs_scsi_init() comes before ufs_scsi_add_lu(), which prints why it
+ * fails and returns an errno value.
  */
 void	ufs_query_init(struct ufs_dev *);
 void	ufs_query_exec(struct ufs_dev *, struct ufs_task *);
 void	ufs_query_reset(struct ufs_dev *);
+void	ufs_scsi_init(struct ufs_dev *);
+int	ufs_scsi_add_lu(struct ufs_dev *, int lun, nvlist_t *);
 void	ufs_scsi_submit(struct ufs_dev *, struct ufs_task *);
 
 /* Device layer, called by query and SCSI. */

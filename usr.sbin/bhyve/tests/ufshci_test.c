@@ -17,11 +17,13 @@
 #include <sys/endian.h>
 
 #include <atf-c.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <pthread_np.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ufshci_test_env.h"
 
@@ -31,7 +33,7 @@ ATF_TC_BODY(pci_identity, tc)
 	struct pci_devinst *pi;
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	pi = t->pi;
 
@@ -53,7 +55,7 @@ ATF_TC_BODY(reg_reset_values, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 
 	ATF_CHECK_EQ(0x01871F1F, t_rd(t, 0x00));	/* CAP */
@@ -71,7 +73,7 @@ ATF_TC_BODY(reg_access_size, tc)
 	struct pci_devinst *pi;
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	pi = t->pi;
 
@@ -92,7 +94,7 @@ ATF_TC_BODY(reg_read_only, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 
 	t_wr(t, 0x00, 0);
@@ -108,7 +110,7 @@ ATF_TC_BODY(pcireg_override, tc)
 {
 	struct tctx *t;
 
-	t = t_new("pcireg.vendor=0x144d,pcireg.device=0xc00c");
+	t = t_new("/a.img,pcireg.vendor=0x144d,pcireg.device=0xc00c");
 	ATF_REQUIRE(t != NULL);
 
 	ATF_CHECK_EQ(0x144d, pci_get_cfgdata16(t->pi, PCIR_VENDOR));
@@ -121,7 +123,7 @@ ATF_TC_BODY(hce_enable, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 
 	/* No UIC command is taken while the controller is disabled. */
@@ -161,7 +163,7 @@ ATF_TC_BODY(link_startup, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_wr(t, 0x34, 1);
 
@@ -185,7 +187,7 @@ ATF_TC_BODY(dme_get, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -225,7 +227,7 @@ ATF_TC_BODY(dme_peer_link, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_wr(t, 0x34, 1);
 
@@ -263,7 +265,7 @@ ATF_TC_BODY(dme_errors, tc)
 	struct tctx *t;
 	size_t i;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -324,7 +326,7 @@ ATF_TC_BODY(power_mode_change, tc)
 	struct tctx *t;
 	size_t i;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -356,7 +358,7 @@ ATF_TC_BODY(hibern8, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -376,7 +378,7 @@ ATF_TC_BODY(irq_msix, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_wr(t, 0x34, 1);
 
@@ -403,7 +405,7 @@ ATF_TC_BODY(irq_enable_late, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_wr(t, 0x34, 1);
 	t_uic(t, 0x16, 0, 0);
@@ -435,7 +437,7 @@ ATF_TC_BODY(irq_lintr, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t->pi->pi_msix.enabled = 0;
 	t_wr(t, 0x34, 1);
@@ -489,7 +491,7 @@ ATF_TC_BODY(list_registers, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_wr(t, 0x34, 1);
 
@@ -538,7 +540,7 @@ ATF_TC_BODY(nop, tc)
 	struct ufshci_upiu_header *header;
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	(void)t_irqs(t);
@@ -576,7 +578,7 @@ ATF_TC_BODY(ocs_command_type, tc)
 	struct tctx *t;
 	size_t i;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -602,7 +604,7 @@ ATF_TC_BODY(ocs_response_size, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -630,7 +632,7 @@ ATF_TC_BODY(stopped_list, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -655,7 +657,7 @@ ATF_TC_BODY(bus_error, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	(void)t_irqs(t);
@@ -735,7 +737,7 @@ ATF_TC_BODY(request_addresses, tc)
 	struct tctx *t;
 	uint8_t *low;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -794,7 +796,7 @@ ATF_TC_BODY(high_memory, tc)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t->base = T_HIGH;
 	t_up(t);
@@ -814,7 +816,7 @@ ATF_TC_BODY(doorbell_order, tc)
 	struct tctx *t;
 	int order[4];
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -982,7 +984,7 @@ ATF_TC_BODY(desc_device, tc)
 	uint32_t features;
 	struct tctx *t;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	desc = read_desc(t, UFSHCI_DESC_TYPE_DEVICE, 0);
 	ATF_REQUIRE(desc != NULL);
 	ATF_CHECK_EQ(89, desc[0]);			/* bLength */
@@ -990,7 +992,7 @@ ATF_TC_BODY(desc_device, tc)
 	ATF_CHECK_EQ(64, desc[DEV_OFF(bQueueDepth)]);
 	ATF_CHECK_EQ(0, be16dec(&desc[DEV_OFF(wManufacturerID)]));
 	ATF_CHECK_EQ(0x01, desc[DEV_OFF(bDeviceSubClass)]);
-	ATF_CHECK_EQ(0, desc[DEV_OFF(bNumberLU)]);
+	ATF_CHECK_EQ(1, desc[DEV_OFF(bNumberLU)]);
 	ATF_CHECK_EQ(4, desc[DEV_OFF(bNumberWLU)]);
 	ATF_CHECK_EQ(0, desc[DEV_OFF(bBootEnable)]);
 	ATF_CHECK_EQ(0x01, desc[DEV_OFF(bInitPowerMode)]);
@@ -1032,7 +1034,7 @@ ATF_TC_BODY(desc_sizes, tc)
 	struct tctx *t;
 	size_t i;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	for (i = 0; i < nitems(sizes); i++) {
 		desc = read_desc(t, sizes[i].idn, sizes[i].index);
 		ATF_REQUIRE_MSG(desc != NULL, "descriptor %02xh", sizes[i].idn);
@@ -1059,10 +1061,12 @@ ATF_TC_BODY(desc_geometry, tc)
 	const uint8_t *desc;
 	struct tctx *t;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	desc = read_desc(t, UFSHCI_DESC_TYPE_GEOMETRY, 0);
 	ATF_REQUIRE(desc != NULL);
-	ATF_CHECK_EQ(0, be64dec(&desc[GEO_OFF(qTotalRawDeviceCapacity)]));
+	/* 64 MB in units of 512 bytes */
+	ATF_CHECK_EQ(131072,
+	    be64dec(&desc[GEO_OFF(qTotalRawDeviceCapacity)]));
 	ATF_CHECK_EQ(0, desc[GEO_OFF(bMaxNumberLU)]);		/* 8 LUs */
 	ATF_CHECK(be32dec(&desc[GEO_OFF(dSegmentSize)]) > 0);
 	ATF_CHECK(desc[GEO_OFF(bAllocationUnitSize)] > 0);
@@ -1084,8 +1088,8 @@ ATF_TC_BODY(desc_unit, tc)
 	struct tctx *t;
 	int lun;
 
-	t = new_running("");
-	for (lun = 0; lun < 8; lun++) {
+	t = new_running("/a.img");
+	for (lun = 1; lun < 8; lun++) {
 		desc = read_desc(t, UFSHCI_DESC_TYPE_UNIT, lun);
 		ATF_REQUIRE_MSG(desc != NULL, "lun %d", lun);
 		ATF_CHECK_EQ(lun, desc[UNIT_OFF(bUnitIndex)]);
@@ -1118,7 +1122,7 @@ ATF_TC_BODY(desc_configuration, tc)
 	struct tctx *t;
 	int i, lun;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	desc = read_desc(t, UFSHCI_DESC_TYPE_CONFIGURATION, 0);
 	ATF_REQUIRE(desc != NULL);
 	ATF_CHECK_EQ(0, desc[0x02]);		/* bConfDescContinue */
@@ -1127,7 +1131,7 @@ ATF_TC_BODY(desc_configuration, tc)
 	ATF_CHECK_EQ(0x7f, desc[0x06]);		/* bHighPriorityLUN */
 	for (i = 0x07; i < 0x16; i++)
 		ATF_CHECK_EQ_MSG(0, desc[i], "byte %d", i);
-	for (lun = 0; lun < 8; lun++) {
+	for (lun = 1; lun < 8; lun++) {
 		unit = &desc[0x16 + lun * 0x1a];
 		for (i = 0; i < 0x1a; i++)	/* 09h: bLogicalBlockSize */
 			ATF_CHECK_EQ_MSG(i == 9 ? 12 : 0, unit[i],
@@ -1158,13 +1162,15 @@ read_string(struct tctx *t, uint8_t index, char buf[128])
 ATF_TC_WITHOUT_HEAD(desc_strings);
 ATF_TC_BODY(desc_strings, tc)
 {
+	static const char prefix[] = "/a.img,ser=";
+	const size_t len = sizeof(prefix) - 1;
 	uint8_t dev[89];
 	char buf[128], opts[140], serial[2][128];
 	const uint8_t *desc;
 	struct tctx *t;
 	int i;
 
-	t = new_running("ser=X-1");
+	t = new_running("/a.img,ser=X-1");
 	desc = read_desc(t, UFSHCI_DESC_TYPE_DEVICE, 0);
 	ATF_REQUIRE(desc != NULL);
 	memcpy(dev, desc, sizeof(dev));
@@ -1187,7 +1193,7 @@ ATF_TC_BODY(desc_strings, tc)
 
 	/* The default depends on the PCI location. */
 	for (i = 0; i < 2; i++) {
-		t = new_running("");
+		t = new_running("/a.img");
 		ATF_CHECK_EQ(20,
 		    read_string(t, dev[DEV_OFF(iSerialNumber)], serial[i]));
 	}
@@ -1195,13 +1201,13 @@ ATF_TC_BODY(desc_strings, tc)
 
 	/* A descriptor has room for 126 characters. */
 	memset(opts, 'S', sizeof(opts));
-	memcpy(opts, "ser=", 4);
-	opts[4 + 127] = '\0';
+	memcpy(opts, prefix, len);
+	opts[len + 127] = '\0';
 	ATF_CHECK_EQ(NULL, t_new(opts));
-	opts[4 + 126] = '\0';
+	opts[len + 126] = '\0';
 	t = new_running(opts);
 	ATF_CHECK_EQ(126, read_string(t, dev[DEV_OFF(iSerialNumber)], buf));
-	ATF_CHECK_STREQ(opts + 4, buf);
+	ATF_CHECK_STREQ(opts + len, buf);
 }
 
 /* UFS 2.2 10.7.9.6 for the length and 10.6.2 for the padding */
@@ -1221,7 +1227,7 @@ ATF_TC_BODY(desc_truncated, tc)
 	uint16_t got, padded;
 	size_t i, j;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	resp = query(t, UFSHCI_QUERY_FUNC_STANDARD_READ_REQUEST,
 	    UFSHCI_QUERY_OPCODE_READ_DESCRIPTOR, UFSHCI_DESC_TYPE_DEVICE, 0, 0,
 	    sizeof(whole));
@@ -1257,7 +1263,7 @@ ATF_TC_BODY(flag_device_init, tc)
 {
 	struct tctx *t;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	ATF_CHECK_EQ(0, read_flag(t, 0x01));
 	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x01));
 	ATF_CHECK_EQ(0, read_flag(t, 0x01));
@@ -1277,7 +1283,7 @@ ATF_TC_BODY(flags, tc)
 	struct tctx *t;
 	size_t i;
 
-	t = new_running("");
+	t = new_running("/a.img");
 
 	/* fBackgroundOpsEn can be written any number of times. */
 	ATF_CHECK_EQ(1, read_flag(t, 0x04));
@@ -1342,7 +1348,7 @@ ATF_TC_BODY(flag_purge, tc)
 {
 	struct tctx *t;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	ATF_CHECK_EQ(0, read_attr(t, 0x06));
 	ATF_CHECK_EQ(0xf6,
 	    query_code(t, UFSHCI_QUERY_OPCODE_READ_FLAG, 0x06, 0, 0, 0));
@@ -1358,7 +1364,7 @@ ATF_TC_BODY(attr_ref_clk, tc)
 {
 	struct tctx *t;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	ATF_CHECK_EQ(1, read_attr(t, 0x0a));		/* 26 MHz */
 	ATF_CHECK_EQ(0, write_attr(t, 0x0a, 0));
 	ATF_CHECK_EQ(0, read_attr(t, 0x0a));
@@ -1395,7 +1401,7 @@ ATF_TC_BODY(attributes, tc)
 	uint32_t idn;
 	size_t i;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	desc = read_desc(t, UFSHCI_DESC_TYPE_DEVICE, 0);
 	ATF_REQUIRE(desc != NULL);
 	memcpy(dev, desc, sizeof(dev));
@@ -1509,7 +1515,7 @@ ATF_TC_BODY(attr_timestamp, tc)
 	size_t i;
 	int idn;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	ATF_CHECK_EQ(0, write_attr(t, 0x03, 5));	/* bActiveICCLevel */
 	ATF_CHECK_EQ(0, write_attr(t, 0x0a, 3));	/* bRefClkFreq */
 	read_all_attrs(t, before);
@@ -1561,7 +1567,7 @@ ATF_TC_BODY(query_index_selector, tc)
 	const uint8_t wr = UFSHCI_QUERY_OPCODE_WRITE_ATTRIBUTE;
 	struct tctx *t;
 
-	t = new_running("");
+	t = new_running("/a.img");
 
 	/* One element for the device */
 	ATF_CHECK_EQ(0xfc, query_code(t, rd, 0x0a, 1, 0, 0));
@@ -1604,7 +1610,7 @@ ATF_TC_BODY(query_errors, tc)
 	size_t i;
 	int op;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	for (i = 0; i < nitems(attrs); i++)
 		ATF_CHECK_EQ_MSG(0xfd, query_code(t,
 		    UFSHCI_QUERY_OPCODE_READ_ATTRIBUTE, attrs[i], 0, 0, 0),
@@ -1663,7 +1669,7 @@ ATF_TC_BODY(desc_write, tc)
 	size_t i;
 	int idn;
 
-	t = new_running("");
+	t = new_running("/a.img");
 	desc = read_desc(t, UFSHCI_DESC_TYPE_CONFIGURATION, 0);
 	ATF_REQUIRE(desc != NULL);
 	memcpy(before, desc, sizeof(before));
@@ -1702,7 +1708,7 @@ ATF_TC_BODY(query_reset, tc)
 	struct ufs_dev *dev;
 	struct tctx *t;
 
-	t = new_running("");
+	t = new_running("/a.img");
 
 	/* Persistent, write once and power on reset */
 	ATF_CHECK_EQ(0, write_attr(t, 0x0a, 0));	/* bRefClkFreq */
@@ -1747,39 +1753,6 @@ ATF_TC_BODY(query_reset, tc)
 	ATF_CHECK_EQ(0x11, read_attr(t, 0x02));
 }
 
-/* UFS 2.2 10.7.2: LUN 0 does not exist, so the sense is 5/25/00. */
-ATF_TC_WITHOUT_HEAD(command_unsupported);
-ATF_TC_BODY(command_unsupported, tc)
-{
-	static const uint8_t test_unit_ready[16];
-	const struct ufshci_cmd_response_upiu *resp;
-	struct tctx *t;
-
-	t = t_new("");
-	ATF_REQUIRE(t != NULL);
-	t_up(t);
-
-	t_cdb(t, 7, 2, test_unit_ready, UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER,
-	    0, 0);
-	/* 32 bytes and 20 of sense data, the smallest area that is enough */
-	t_utrd(t, 7)->response_upiu_length = 52 / 4;
-	t_ring(t, 1u << 7);
-	check_completed(t, 7, 0);
-	resp = (const void *)t_resp(t, 7);
-	ATF_CHECK_EQ(0x21, resp->header.trans_type);
-	ATF_CHECK_EQ(2, resp->header.lun);
-	ATF_CHECK_EQ(7, resp->header.task_tag);
-	ATF_CHECK_EQ(0, resp->header.response);
-	ATF_CHECK_EQ(0x02, resp->header.ext_iid_or_status);
-	ATF_CHECK_EQ(20, be16toh(resp->header.data_segment_length));
-	ATF_CHECK_EQ(18, be16toh(resp->sense_data_len));
-	ATF_CHECK_EQ(0x70, resp->sense_data[0]);
-	ATF_CHECK_EQ(0x05, resp->sense_data[2]);
-	ATF_CHECK_EQ(10, resp->sense_data[7]);
-	ATF_CHECK_EQ(0x25, resp->sense_data[12]);
-	ATF_CHECK_EQ(0, resp->sense_data[13]);
-}
-
 /* UFS 2.2 10.7.10 */
 ATF_TC_WITHOUT_HEAD(reject_upiu);
 ATF_TC_BODY(reject_upiu, tc)
@@ -1791,7 +1764,7 @@ ATF_TC_BODY(reject_upiu, tc)
 	const uint8_t *resp;
 	size_t i;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -1837,7 +1810,7 @@ ATF_TC_BODY(slot_ownership, tc)
 	struct ufs_task *task;
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	(void)t_irqs(t);
@@ -1878,7 +1851,7 @@ ATF_TC_BODY(task_outcomes, tc)
 	struct ufshci_utp_xfer_req_desc *utrd;
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	t_hold(NULL, NULL);
@@ -1934,7 +1907,7 @@ ATF_TC_BODY(request_copy, tc)
 	struct tctx *t;
 	int i;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	t_hold(NULL, NULL);
@@ -1968,7 +1941,7 @@ ATF_TC_BODY(bus_error_late, tc)
 	struct tctx *t;
 	int slot;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	t_hold(NULL, NULL);
@@ -2030,7 +2003,7 @@ ATF_TC_BODY(reset_outstanding, tc)
 	struct ufs_task *task;
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -2097,7 +2070,7 @@ ATF_TC_BODY(reset_during_access, tc)
 	struct ufshci_utp_xfer_req_desc *utrd;
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 
@@ -2221,7 +2194,7 @@ prdt_new(void)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	t_hold(NULL, NULL);
@@ -2933,7 +2906,7 @@ ia_new(uint32_t utriacr)
 {
 	struct tctx *t;
 
-	t = t_new("");
+	t = t_new("/a.img");
 	ATF_REQUIRE(t != NULL);
 	t_up(t);
 	t_wr(t, 0x4c, utriacr);
@@ -3435,10 +3408,1325 @@ ATF_TC_BODY(ia_no_timer, tc)
 	ATF_CHECK_EQ(4, timer_msecs());
 
 	ATF_REQUIRE(freopen("stderr", "w+", stderr) != NULL);
-	ATF_CHECK_EQ(NULL, t_new(""));
+	ATF_CHECK_EQ(NULL, t_new("/a.img"));
 	rewind(stderr);
 	ATF_REQUIRE(fgets(message, sizeof(message), stderr) != NULL);
 	ATF_CHECK_MATCH("ufshci: .*timer", message);
+}
+
+/*
+ * SCSI commands.  Section numbers are those of UFS 2.2.
+ */
+
+#define	CDB(...)	((const uint8_t [16]){ __VA_ARGS__ })
+#define	T_IN		UFSHCI_DATA_DIRECTION_FROM_TGT_TO_SYS
+#define	T_OUT		UFSHCI_DATA_DIRECTION_FROM_SYS_TO_TGT
+#define	T_NONE		UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER
+
+/* Flags of a Response UPIU, table 10-14 */
+#define	RESP_O		0x40
+#define	RESP_U		0x20
+
+#define	T_FILL		0xee	/* in the data buffer before a command */
+
+/* Runs one command in slot 5 and checks what every response has in common. */
+static const struct ufshci_cmd_response_upiu *
+scsi(struct tctx *t, uint8_t lun, const uint8_t cdb[16], int dir, uint32_t edtl)
+{
+	const struct ufshci_cmd_response_upiu *resp;
+	size_t i;
+
+	t_cdb(t, 5, lun, cdb, dir, T_DATA, edtl);
+	t_ring(t, 1u << 5);
+	check_completed(t, 5, 0);
+	resp = (const void *)t_resp(t, 5);
+	ATF_CHECK_EQ(0x21, resp->header.trans_type);
+	ATF_CHECK_EQ(lun, resp->header.lun);
+	ATF_CHECK_EQ(5, resp->header.task_tag);
+	ATF_CHECK_EQ(0, resp->header.cmd_set_type);
+	ATF_CHECK_EQ(0, resp->header.response);
+	ATF_CHECK_EQ(0, resp->header.device_infomation);
+	if ((resp->header.flags & (RESP_O | RESP_U)) == 0)
+		ATF_CHECK_EQ(0, resp->residual_transfer_count);
+	else
+		ATF_CHECK(resp->header.flags == RESP_O ||
+		    resp->header.flags == RESP_U);
+	if (resp->header.ext_iid_or_status == 0) {
+		ATF_CHECK_EQ(0, resp->header.data_segment_length);
+		for (i = 0; i < sizeof(resp->sense_data); i++)
+			ATF_CHECK_EQ(0, resp->sense_data[i]);
+	} else {
+		ATF_CHECK_EQ(0x02, resp->header.ext_iid_or_status);
+		ATF_CHECK_EQ(20, be16toh(resp->header.data_segment_length));
+		ATF_CHECK_EQ(18, be16toh(resp->sense_data_len));
+		ATF_CHECK_EQ(0x70, resp->sense_data[0]);
+		ATF_CHECK_EQ(10, resp->sense_data[7]);
+	}
+	return (resp);
+}
+
+/* key/asc/ascq as one number: 5/25/00 is 0x52500 */
+static uint32_t
+sense_code(const uint8_t *sense)
+{
+
+	return ((uint32_t)sense[2] << 16 | sense[12] << 8 | sense[13]);
+}
+
+/* Returns the sense code of a command, 0 for the status GOOD. */
+static uint32_t
+scsi_code(struct tctx *t, uint8_t lun, const uint8_t cdb[16], int dir,
+    uint32_t edtl)
+{
+
+	return (sense_code(scsi(t, lun, cdb, dir, edtl)->sense_data));
+}
+
+/* Runs a command that returns data and succeeds.  Returns the data buffer. */
+static const uint8_t *
+scsi_in(struct tctx *t, uint8_t lun, const uint8_t cdb[16], uint32_t edtl)
+{
+	const struct ufshci_cmd_response_upiu *resp;
+	uint8_t *buf;
+
+	buf = t_mem(t, T_DATA);
+	memset(buf, T_FILL, edtl + 16);
+	resp = scsi(t, lun, cdb, T_IN, edtl);
+	ATF_REQUIRE_EQ_MSG(0, resp->header.ext_iid_or_status,
+	    "lun %#x, opcode %#x: sense %05x", lun, cdb[0],
+	    sense_code(resp->sense_data));
+	return (buf);
+}
+
+/* Runs a command that sends len bytes of data and returns its sense code. */
+static uint32_t
+scsi_out(struct tctx *t, uint8_t lun, const uint8_t cdb[16], const void *data,
+    uint32_t len)
+{
+
+	memcpy(t_mem(t, T_DATA), data, len);
+	return (scsi_code(t, lun, cdb, T_OUT, len));
+}
+
+/* Checks the residual count of the last command, tables 10-14 and 10-16. */
+static void
+check_residual(struct tctx *t, uint8_t flags, uint32_t count)
+{
+	const struct ufshci_cmd_response_upiu *resp;
+
+	resp = (const void *)t_resp(t, 5);
+	ATF_CHECK_EQ(flags, resp->header.flags);
+	ATF_CHECK_EQ(count, be32toh(resp->residual_transfer_count));
+}
+
+static uint32_t
+test_unit_ready(struct tctx *t, uint8_t lun)
+{
+
+	return (scsi_code(t, lun, CDB(0x00), T_NONE, 0));
+}
+
+/* A running device whose power on unit attentions have been reported. */
+static struct tctx *
+new_ready(const char *opts)
+{
+	static const uint8_t wluns[] = { 0x81, 0xb0, 0xc4, 0xd0 };
+	struct tctx *t;
+	size_t i;
+
+	t = new_running(opts);
+	for (i = 0; i < 8; i++)
+		(void)test_unit_ready(t, i);
+	for (i = 0; i < nitems(wluns); i++)
+		(void)test_unit_ready(t, wluns[i]);
+	return (t);
+}
+
+/* Starts a device and returns in buf what it prints to stderr. */
+static struct tctx *
+new_output(const char *opts, char *buf, size_t size)
+{
+	struct tctx *t;
+	ssize_t n;
+	int fd, saved;
+
+	fflush(stderr);
+	saved = dup(STDERR_FILENO);
+	fd = open("stderr.txt", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	ATF_REQUIRE(saved != -1 && fd != -1);
+	ATF_REQUIRE(dup2(fd, STDERR_FILENO) != -1);
+	t = t_new(opts);
+	fflush(stderr);
+	ATF_REQUIRE(dup2(saved, STDERR_FILENO) != -1);
+	n = pread(fd, buf, size - 1, 0);
+	ATF_REQUIRE(n >= 0);
+	buf[n] = '\0';
+	close(fd);
+	close(saved);
+	return (t);
+}
+
+/* Checks that pe_init fails, prints the text, and leaves no timer behind. */
+static void
+check_refused(const char *opts, const char *text)
+{
+	char buf[512];
+	int timers;
+
+	timers = timer_count();
+	ATF_CHECK_EQ_MSG(NULL, new_output(opts, buf, sizeof(buf)),
+	    "\"%s\" was accepted", opts);
+	ATF_CHECK_MSG(strstr(buf, text) != NULL &&
+	    strstr(buf, "pci.0.") != NULL, "\"%s\" printed \"%s\"", opts, buf);
+	ATF_CHECK_EQ_MSG(timers, timer_count(), "\"%s\"", opts);
+}
+
+static uint64_t
+lu_blocks(struct tctx *t, uint8_t lun)
+{
+	const uint8_t *desc;
+
+	desc = read_desc(t, UFSHCI_DESC_TYPE_UNIT, lun);
+	ATF_REQUIRE(desc != NULL);
+	return (be64dec(&desc[UNIT_OFF(qLogicalBlockCount)]));
+}
+
+/* UFS 2.2 12.3.2: a read-only file is permanently write protected. */
+ATF_TC_WITHOUT_HEAD(desc_read_only);
+ATF_TC_BODY(desc_read_only, tc)
+{
+	const uint8_t *desc;
+	struct tctx *t;
+	int lun, wp;
+
+	t = new_running("/a.img,lun.3.path=/b.img,lun.3.ro=true");
+	for (lun = 0; lun < 8; lun++) {
+		wp = lun == 3 ? 0x02 : 0x00;
+		desc = read_desc(t, UFSHCI_DESC_TYPE_UNIT, lun);
+		ATF_REQUIRE(desc != NULL);
+		ATF_CHECK_EQ(wp, desc[UNIT_OFF(bLUWriteProtect)]);
+		desc = read_desc(t, UFSHCI_DESC_TYPE_CONFIGURATION, 0);
+		ATF_REQUIRE(desc != NULL);
+		ATF_CHECK_EQ(wp, desc[0x16 + lun * 0x1a + 0x02]);
+	}
+
+	/* fPermanentWPEn is set and counts as written. */
+	ATF_CHECK_EQ(1, read_flag(t, 0x02));
+	ATF_CHECK_EQ(0xf8, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x02));
+	ATF_CHECK_EQ(0xf8, write_flag(t, UFSHCI_QUERY_OPCODE_TOGGLE_FLAG,
+	    0x02));
+	ATF_CHECK_EQ(0xf8, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x02));
+	ATF_CHECK_EQ(1, read_flag(t, 0x02));
+	/* fPowerOnWPEn is not affected. */
+	ATF_CHECK_EQ(0, read_flag(t, 0x03));
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x03));
+
+	/* A reset changes neither. */
+	t_wr(t, 0x34, 0);
+	t_up(t);
+	ATF_CHECK_EQ(1, read_flag(t, 0x02));
+	ATF_CHECK_EQ(0xf8, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x02));
+
+	/* Without such an LU the guest can write the flag once. */
+	t = new_running("/a.img,lun.3.path=/b.img");
+	desc = read_desc(t, UFSHCI_DESC_TYPE_UNIT, 3);
+	ATF_REQUIRE(desc != NULL);
+	ATF_CHECK_EQ(0x00, desc[UNIT_OFF(bLUWriteProtect)]);
+	ATF_CHECK_EQ(0, read_flag(t, 0x02));
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x02));
+}
+
+/* The WP bit in the header of the mode parameters, 11.4.1.4 */
+static bool
+lu_write_protected(struct tctx *t, uint8_t lun)
+{
+
+	return ((scsi_in(t, lun, CDB(0x5a, 0, 0x3f, 0, 0, 0, 0, 0, 255),
+	    255)[3] & 0x80) != 0);
+}
+
+ATF_TC_WITHOUT_HEAD(cfg_paths);
+ATF_TC_BODY(cfg_paths, tc)
+{
+	struct t_disk odd = { .path = "/odd.img", .size = 4096 * 10 + 512,
+	    .sectsz = 512 };
+	struct t_disk one = { .path = "/one.img", .size = 4096,
+	    .sectsz = 4096 };
+	struct t_disk tiny = { .path = "/tiny.img", .size = 2048,
+	    .sectsz = 512 };
+	struct t_disk big = { .path = "/big.img", .size = 1024 * 1024,
+	    .sectsz = 8192 };
+	struct t_disk a = { .path = "/a.img", .size = 1024 * 1024,
+	    .sectsz = 512 };
+	struct t_disk b = { .path = "/b.img", .size = 2048 * 1024,
+	    .sectsz = 512 };
+	struct t_disk none = { .path = "ser=X" };
+	struct t_disk named = { .path = "/ufshci_test.img" };
+	char buf[512], expected[128];
+	const uint8_t *data;
+	struct tctx *t;
+	int lun;
+
+	t_disk(&none);
+	t_disk(&named);
+	t_disk(&odd);
+	t_disk(&one);
+	t_disk(&tiny);
+	t_disk(&big);
+	t_disk(&a);
+	t_disk(&b);
+
+	/* LU 0 only */
+	t = new_output("/a.img", buf, sizeof(buf));
+	ATF_REQUIRE(t != NULL);
+	ATF_CHECK_STREQ("", buf);
+	ATF_CHECK_STREQ("0:4:0:0", a.ident);
+	ATF_CHECK_EQ(-1, a.bootindex);
+	t_up(t);
+	ATF_CHECK_EQ(256, lu_blocks(t, 0));
+	for (lun = 1; lun < 8; lun++)
+		ATF_CHECK_EQ(0, lu_blocks(t, lun));
+	(void)test_unit_ready(t, 0);
+	ATF_CHECK(!lu_write_protected(t, 0));
+
+	/* ro is for LU 0 and ser is for the device. */
+	t = new_ready("/a.img,ro,ser=X");
+	ATF_CHECK(lu_write_protected(t, 0));
+	data = scsi_in(t, 0, CDB(0x12, 1, 0x80, 0, 255), 255);
+	ATF_CHECK_EQ(1, data[3]);
+	ATF_CHECK_EQ('X', data[4]);
+
+	/* The other LUs, with options of their own */
+	t = new_ready("/a.img,lun.7.path=/b.img,lun.7.ro=true,"
+	    "lun.7.bootindex=3");
+	ATF_CHECK_EQ(256, lu_blocks(t, 0));
+	ATF_CHECK_EQ(512, lu_blocks(t, 7));
+	ATF_CHECK(!lu_write_protected(t, 0));
+	ATF_CHECK(lu_write_protected(t, 7));
+	ATF_CHECK_STREQ("0:6:0:0", a.ident);
+	ATF_CHECK_STREQ("0:6:0:7", b.ident);
+	ATF_CHECK_EQ(-1, a.bootindex);
+	ATF_CHECK_EQ(3, b.bootindex);
+
+	/* LU 0 may be missing, or come from its node. */
+	t = new_ready("lun.2.path=/b.img");
+	ATF_CHECK_EQ(0, lu_blocks(t, 0));
+	ATF_CHECK_EQ(512, lu_blocks(t, 2));
+	t = new_ready("lun.0.path=/b.img");
+	ATF_CHECK_EQ(512, lu_blocks(t, 0));
+
+	/* The rest of the file is not used. */
+	t = new_output("/odd.img", buf, sizeof(buf));
+	ATF_REQUIRE(t != NULL);
+	snprintf(expected, sizeof(expected), "pci.0.%d.0.lun.0",
+	    t->pi->pi_slot);
+	ATF_CHECK_MSG(strstr(buf, expected) != NULL, "printed \"%s\"", buf);
+	t_up(t);
+	ATF_CHECK_EQ(10, lu_blocks(t, 0));
+
+	/* The smallest LU */
+	t = new_output("/one.img", buf, sizeof(buf));
+	ATF_REQUIRE(t != NULL);
+	ATF_CHECK_STREQ("", buf);
+	t_up(t);
+	ATF_CHECK_EQ(1, lu_blocks(t, 0));
+
+	check_refused("", "no logical unit, set lun.0.path");
+	/* Without a comma this is the path of LU 0. */
+	check_refused("ser=X", "lun.0.path: cannot open \"ser=X\"");
+	/* The message has the value of the reference, bhyve_config(5). */
+	check_refused("/a.img,lun.1.path=/%(name).img",
+	    "lun.1.path: cannot open \"/ufshci_test.img\"");
+	check_refused("lun.8.path=/a.img", "lun.8");
+	check_refused("/a.img,lun.8.path=/b.img", "lun.8");
+	check_refused("/a.img,lun.01.path=/b.img", "lun.01");
+	check_refused("/a.img,lun.x.path=/b.img", "lun.x");
+	/* The character before "0" */
+	check_refused("/a.img,lun./.path=/b.img", "lun./");
+	check_refused("/a.img,lun.1=/b.img", "lun.1");
+	check_refused("/a.img,lun.1.ro=true", "lun.1 has no path");
+	check_refused("/tiny.img", "lun.0");
+	check_refused("/a.img,lun.3.path=/tiny.img", "lun.3");
+	check_refused("/big.img", "lun.0");
+}
+
+/* VPD page 80h of LU 0 */
+static void
+read_serial(struct tctx *t, char buf[256])
+{
+	const uint8_t *data;
+
+	data = scsi_in(t, 0, CDB(0x12, 1, 0x80, 0, 255), 255);
+	ATF_CHECK_EQ(0x80, data[1]);
+	memcpy(buf, &data[4], data[3]);
+	buf[data[3]] = '\0';
+}
+
+ATF_TC_WITHOUT_HEAD(two_devices);
+ATF_TC_BODY(two_devices, tc)
+{
+	char serial[2][256], string[128];
+	struct tctx *t;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		t = new_running("/a.img");
+		ATF_CHECK_EQ(4 + i, t->pi->pi_slot);
+		read_serial(t, serial[i]);
+		ATF_CHECK_EQ(20, strlen(serial[i]));
+		(void)read_string(t, read_desc(t, UFSHCI_DESC_TYPE_DEVICE,
+		    0)[DEV_OFF(iSerialNumber)], string);
+		ATF_CHECK_STREQ(string, serial[i]);
+	}
+	ATF_CHECK(strcmp(serial[0], serial[1]) != 0);
+}
+
+/* 11.3.2 and 11.5 */
+ATF_TC_WITHOUT_HEAD(inquiry);
+ATF_TC_BODY(inquiry, tc)
+{
+	static const uint8_t pages_unmap[] = {
+		0x00, 0x80, 0x83, 0x87, 0xb0, 0xb1, 0xb2
+	};
+	static const uint8_t pages_wlun[] = { 0x00, 0x80, 0x83, 0x87 };
+	struct t_disk nodel = { .path = "/nodel.img", .size = 1024 * 1024,
+	    .sectsz = 512 };
+	uint8_t id[2][256];
+	const uint8_t *buf;
+	struct tctx *t;
+	int i;
+
+	t_disk(&nodel);
+	t = new_running("/a.img,lun.1.path=/nodel.img,"
+	    "lun.2.path=/c.img,lun.2.ro=true,ser=SN-7");
+
+	/* Table 11-4 */
+	buf = scsi_in(t, 0, CDB(0x12, 0, 0, 0, 36), 36);
+	check_residual(t, 0, 0);
+	ATF_CHECK_EQ(0x00, buf[0]);
+	ATF_CHECK_EQ(0x00, buf[1]);
+	ATF_CHECK_EQ(0x06, buf[2]);			/* SPC-4 */
+	ATF_CHECK_EQ(0x02, buf[3]);
+	ATF_CHECK_EQ(31, buf[4]);
+	ATF_CHECK_EQ(0x00, buf[5]);
+	ATF_CHECK_EQ(0x00, buf[6]);
+	ATF_CHECK_EQ(0x02, buf[7]);
+	ATF_CHECK_EQ(0, memcmp(&buf[8], "BHYVE   BHYVE UFS       0001", 28));
+	ATF_CHECK_EQ(T_FILL, buf[36]);
+
+	/* The page code needs EVPD. */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x12, 0, 0x80, 0, 255), T_IN,
+	    255));
+
+	/* 11.5.3, the page of 11.5.4 is mandatory. */
+	buf = scsi_in(t, 0, CDB(0x12, 1, 0x00, 0, 255), 255);
+	ATF_CHECK_EQ(0x00, buf[0]);
+	ATF_CHECK_EQ(0x00, buf[1]);
+	ATF_CHECK_EQ(sizeof(pages_unmap), be16dec(&buf[2]));
+	ATF_CHECK_EQ(0, memcmp(&buf[4], pages_unmap, sizeof(pages_unmap)));
+	check_residual(t, RESP_U, 255 - 4 - sizeof(pages_unmap));
+	/* B2h is there only when UNMAP works. */
+	for (i = 1; i <= 2; i++) {
+		buf = scsi_in(t, i, CDB(0x12, 1, 0x00, 0, 255), 255);
+		ATF_CHECK_EQ(sizeof(pages_unmap) - 1, be16dec(&buf[2]));
+		ATF_CHECK_EQ(0,
+		    memcmp(&buf[4], pages_unmap, sizeof(pages_unmap) - 1));
+		ATF_CHECK_EQ(0x52400, scsi_code(t, i,
+		    CDB(0x12, 1, 0xb2, 0, 255), T_IN, 255));
+	}
+
+	buf = scsi_in(t, 0, CDB(0x12, 1, 0x80, 0, 255), 255);
+	ATF_CHECK_EQ(0x80, buf[1]);
+	ATF_CHECK_EQ(4, be16dec(&buf[2]));
+	ATF_CHECK_EQ(0, memcmp(&buf[4], "SN-7", 4));
+
+	/* One T10 vendor identification, which differs between the LUs */
+	for (i = 0; i < 2; i++) {
+		buf = scsi_in(t, i, CDB(0x12, 1, 0x83, 0, 255), 255);
+		ATF_CHECK_EQ(0x83, buf[1]);
+		ATF_CHECK_EQ(0x02, buf[4]);		/* ASCII */
+		ATF_CHECK_EQ(0x01, buf[5]);		/* this LU, T10 */
+		ATF_CHECK(buf[7] > 8);
+		ATF_CHECK_EQ(4 + buf[7], be16dec(&buf[2]));
+		ATF_CHECK_EQ(0, memcmp(&buf[8], "BHYVE   ", 8));
+		ATF_CHECK(memmem(&buf[16], buf[7] - 8, "SN-7", 4) != NULL);
+		memcpy(id[i], buf, 255);
+	}
+	ATF_CHECK_EQ(id[0][7], id[1][7]);
+	ATF_CHECK(memcmp(&id[0][8], &id[1][8], id[0][7]) != 0);
+
+	/* Each LU has its own mode pages, tables 11-72 and 11-73. */
+	buf = scsi_in(t, 0, CDB(0x12, 1, 0x87, 0, 255), 255);
+	ATF_CHECK_EQ(0x87, buf[1]);
+	ATF_CHECK_EQ(12, be16dec(&buf[2]));
+	ATF_CHECK_EQ(0, memcmp(&buf[4],
+	    "\x01\x00\x00\x00\x08\x00\x00\x00\x0a\x00\x00\x00", 12));
+
+	buf = scsi_in(t, 0, CDB(0x12, 1, 0xb0, 0, 255), 255);
+	ATF_CHECK_EQ(0xb0, buf[1]);
+	ATF_CHECK_EQ(0x3c, be16dec(&buf[2]));
+	ATF_CHECK_EQ(1048576, be32dec(&buf[20]));
+	ATF_CHECK_EQ(1, be32dec(&buf[24]));
+	for (i = 1; i <= 2; i++) {
+		buf = scsi_in(t, i, CDB(0x12, 1, 0xb0, 0, 255), 255);
+		ATF_CHECK_EQ(0x3c, be16dec(&buf[2]));
+		ATF_CHECK_EQ(0, be32dec(&buf[20]));
+		ATF_CHECK_EQ(0, be32dec(&buf[24]));
+	}
+
+	buf = scsi_in(t, 0, CDB(0x12, 1, 0xb1, 0, 255), 255);
+	ATF_CHECK_EQ(0xb1, buf[1]);
+	ATF_CHECK_EQ(0x3c, be16dec(&buf[2]));
+	ATF_CHECK_EQ(1, be16dec(&buf[4]));		/* does not rotate */
+
+	buf = scsi_in(t, 0, CDB(0x12, 1, 0xb2, 0, 255), 255);
+	ATF_CHECK_EQ(0xb2, buf[1]);
+	ATF_CHECK_EQ(4, be16dec(&buf[2]));
+	ATF_CHECK_EQ(0x80, buf[5]);			/* LBPU only */
+	ATF_CHECK_EQ(0x02, buf[6]);			/* thin */
+
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x12, 1, 0x81, 0, 255), T_IN,
+	    255));
+
+	/* A well-known LU has no block device pages and no mode pages. */
+	buf = scsi_in(t, 0xd0, CDB(0x12, 1, 0x00, 0, 255), 255);
+	ATF_CHECK_EQ(0x1e, buf[0]);
+	ATF_CHECK_EQ(sizeof(pages_wlun), be16dec(&buf[2]));
+	ATF_CHECK_EQ(0, memcmp(&buf[4], pages_wlun, sizeof(pages_wlun)));
+	buf = scsi_in(t, 0xd0, CDB(0x12, 1, 0x87, 0, 255), 255);
+	ATF_CHECK_EQ(0, be16dec(&buf[2]));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0xd0, CDB(0x12, 1, 0xb0, 0, 255),
+	    T_IN, 255));
+}
+
+/* The longest serial number fits into the pages that have it. */
+ATF_TC_WITHOUT_HEAD(inquiry_long_serial);
+ATF_TC_BODY(inquiry_long_serial, tc)
+{
+	char opts[160], serial[256];
+	const uint8_t *buf;
+	struct tctx *t;
+
+	memcpy(opts, "/a.img,ser=", 11);
+	memset(&opts[11], 'S', 126);
+	opts[11 + 126] = '\0';
+	t = new_running(opts);
+	read_serial(t, serial);
+	ATF_CHECK_STREQ(&opts[11], serial);
+	buf = scsi_in(t, 0, CDB(0x12, 1, 0x83, 0, 255), 255);
+	ATF_CHECK_EQ(4 + buf[7], be16dec(&buf[2]));
+	ATF_CHECK(memmem(&buf[8], buf[7], &opts[11], 126) != NULL);
+	ATF_CHECK_EQ(T_FILL, buf[8 + buf[7]]);
+}
+
+/* 11.3.8 */
+ATF_TC_WITHOUT_HEAD(read_capacity_10);
+ATF_TC_BODY(read_capacity_10, tc)
+{
+	struct t_disk disk[] = {
+		{ .path = "/1.img", .size = 4096, .sectsz = 512 },
+		{ .path = "/2.img", .size = 4096ll << 32, .sectsz = 512 },
+		{ .path = "/3.img", .size = (4096ll << 32) + 4096,
+		    .sectsz = 512 },
+	};
+	const uint8_t *buf;
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(disk); i++)
+		t_disk(&disk[i]);
+	t = new_ready("/a.img,lun.1.path=/1.img,lun.2.path=/2.img,"
+	    "lun.3.path=/3.img");
+	buf = scsi_in(t, 0, CDB(0x25), 8);
+	ATF_CHECK_EQ(16383, be32dec(&buf[0]));
+	ATF_CHECK_EQ(4096, be32dec(&buf[4]));
+	ATF_CHECK_EQ(T_FILL, buf[8]);
+	check_residual(t, 0, 0);
+	ATF_CHECK_EQ(0, be32dec(scsi_in(t, 1, CDB(0x25), 8)));
+	/* The last LBA is FFFFFFFFh, then it does not fit. */
+	ATF_CHECK_EQ(0xffffffff, be32dec(scsi_in(t, 2, CDB(0x25), 8)));
+	ATF_CHECK_EQ(0xffffffff, be32dec(scsi_in(t, 3, CDB(0x25), 8)));
+	ATF_CHECK_EQ(1ull << 32, be64dec(scsi_in(t, 3, CDB(0x9e, 0x10, 0, 0, 0,
+	    0, 0, 0, 0, 0, 0, 0, 0, 32), 32)));
+}
+
+/* 11.3.9 */
+ATF_TC_WITHOUT_HEAD(read_capacity_16);
+ATF_TC_BODY(read_capacity_16, tc)
+{
+	struct t_disk nodel = { .path = "/nodel.img", .size = 1024 * 1024,
+	    .sectsz = 512 };
+	const uint8_t *buf;
+	struct tctx *t;
+	int i;
+
+	t_disk(&nodel);
+	t = new_ready("/a.img,lun.1.path=/nodel.img");
+	buf = scsi_in(t, 0,
+	    CDB(0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32), 32);
+	ATF_CHECK_EQ(16383, be64dec(&buf[0]));
+	ATF_CHECK_EQ(4096, be32dec(&buf[8]));
+	ATF_CHECK_EQ(0, buf[12]);
+	ATF_CHECK_EQ(0, buf[13]);
+	ATF_CHECK_EQ(0x80, buf[14]);			/* TPE, no TPRZ */
+	for (i = 15; i < 32; i++)
+		ATF_CHECK_EQ(0, buf[i]);
+	ATF_CHECK_EQ(T_FILL, buf[32]);
+
+	/* Fully provisioned, and cut to the allocation length */
+	buf = scsi_in(t, 1, CDB(0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	    15), 32);
+	ATF_CHECK_EQ(255, be64dec(&buf[0]));
+	ATF_CHECK_EQ(0, buf[14]);
+	ATF_CHECK_EQ(T_FILL, buf[15]);
+	check_residual(t, RESP_U, 32 - 15);
+
+	/* Another service action, such as GET LBA STATUS */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x9e, 0x12, 0, 0, 0, 0, 0, 0,
+	    0, 0, 0, 0, 0, 32), T_IN, 32));
+}
+
+/* 11.3.12 */
+ATF_TC_WITHOUT_HEAD(report_luns);
+ATF_TC_BODY(report_luns, tc)
+{
+	static const uint8_t luns[] = { 0, 2 };
+	static const uint8_t wluns[] = { 0x01, 0x30, 0x44, 0x50 };
+	const uint8_t *buf;
+	struct tctx *t;
+	size_t i;
+
+	t = new_running("/a.img,lun.2.path=/b.img");
+	buf = scsi_in(t, 0, CDB(0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 255), 255);
+	ATF_CHECK_EQ(16, be32dec(&buf[0]));
+	ATF_CHECK_EQ(0, be32dec(&buf[4]));
+	for (i = 0; i < nitems(luns); i++)
+		ATF_CHECK_EQ((uint64_t)luns[i] << 48,
+		    be64dec(&buf[8 + i * 8]));
+	check_residual(t, RESP_U, 255 - 24);
+
+	buf = scsi_in(t, 0x81, CDB(0xa0, 0, 1, 0, 0, 0, 0, 0, 0, 255), 255);
+	ATF_CHECK_EQ(32, be32dec(&buf[0]));
+	for (i = 0; i < nitems(wluns); i++)
+		ATF_CHECK_EQ(0xc1ull << 56 | (uint64_t)wluns[i] << 48,
+		    be64dec(&buf[8 + i * 8]));
+
+	buf = scsi_in(t, 2, CDB(0xa0, 0, 2, 0, 0, 0, 0, 0, 0, 255), 255);
+	ATF_CHECK_EQ(48, be32dec(&buf[0]));
+	ATF_CHECK_EQ(2ull << 48, be64dec(&buf[16]));
+	ATF_CHECK_EQ(0xc101ull << 48, be64dec(&buf[24]));
+	ATF_CHECK_EQ(0xc150ull << 48, be64dec(&buf[48]));
+
+	/* The length counts all LUs, also those that do not fit. */
+	buf = scsi_in(t, 0, CDB(0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 16), 16);
+	ATF_CHECK_EQ(16, be32dec(&buf[0]));
+	ATF_CHECK_EQ(T_FILL, buf[16]);
+	check_residual(t, 0, 0);
+
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0xa0, 0, 3, 0, 0, 0, 0, 0, 0,
+	    255), T_IN, 255));
+
+	/* It ran with a pending unit attention and did not clear it. */
+	ATF_CHECK_EQ(0x62900, test_unit_ready(t, 0));
+
+	/* All 8 LUs and the well-known ones, the longest list */
+	t = new_running("/a.img,lun.1.path=/a,lun.2.path=/a,lun.3.path=/a,"
+	    "lun.4.path=/a,lun.5.path=/a,lun.6.path=/a,lun.7.path=/a");
+	buf = scsi_in(t, 0, CDB(0xa0, 0, 2, 0, 0, 0, 0, 0, 0, 255), 255);
+	ATF_CHECK_EQ(96, be32dec(&buf[0]));
+	ATF_CHECK_EQ(7ull << 48, be64dec(&buf[64]));
+	ATF_CHECK_EQ(0xc150ull << 48, be64dec(&buf[96]));
+	ATF_CHECK_EQ(T_FILL, buf[104]);
+}
+
+/* The undefined behavior sanitizer finds a wrong conversion of the length. */
+ATF_TC_WITHOUT_HEAD(allocation_length_max);
+ATF_TC_BODY(allocation_length_max, tc)
+{
+	const uint8_t *buf;
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	buf = scsi_in(t, 0, CDB(0xa0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff),
+	    255);
+	ATF_CHECK_EQ(8, be32dec(&buf[0]));
+	check_residual(t, RESP_U, 255 - 16);
+	buf = scsi_in(t, 0, CDB(0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff,
+	    0xff, 0xff), 255);
+	ATF_CHECK_EQ(16383, be64dec(&buf[0]));
+	check_residual(t, RESP_U, 255 - 32);
+}
+
+#define	MODE_RW		8	/* offsets with all pages, headers included */
+#define	MODE_CACHE	20
+#define	MODE_CONTROL	40
+#define	MODE_LEN	52
+
+/* Reads all mode pages of LU 0.  pc is the page control field. */
+static const uint8_t *
+mode_sense(struct tctx *t, uint8_t pc)
+{
+
+	return (scsi_in(t, 0, CDB(0x5a, 0x08, pc << 6 | 0x3f, 0, 0, 0, 0, 0,
+	    255), 255));
+}
+
+/* 11.3.4 and 11.4 */
+ATF_TC_WITHOUT_HEAD(mode_sense_10);
+ATF_TC_BODY(mode_sense_10, tc)
+{
+	/* Tables 11-63, 11-65 and 11-67.  All pages can be saved. */
+	static const uint8_t pages[MODE_LEN - 8] = {
+		[0] = 0x81, 0x0a, 0x80,
+		[12] = 0x88, 0x12, 0x04,
+		[32] = 0x8a, 0x0a, 0x00, 0x10,
+	};
+	static const struct {
+		uint8_t	page;
+		uint8_t	subpage;
+		uint8_t	off;	/* in pages[] */
+		uint8_t	len;	/* 0: 5/24/00 */
+	} reads[] = {
+		{ 0x01, 0x00, 0, 12 },
+		{ 0x08, 0x00, 12, 20 },
+		{ 0x0a, 0x00, 32, 12 },
+		{ 0x3f, 0x00, 0, 44 },
+		{ 0x3f, 0xff, 0, 44 },
+		{ 0x0a, 0xff, 32, 12 },
+		{ 0x00, 0x00, 0, 0 },
+		{ 0x02, 0x00, 0, 0 },
+		{ 0x1c, 0x00, 0, 0 },
+		{ 0x3e, 0x00, 0, 0 },
+		{ 0x3f, 0x01, 0, 0 },
+		{ 0x0a, 0x01, 0, 0 },
+	};
+	const uint8_t *buf;
+	struct tctx *t;
+	size_t i;
+	uint8_t pc;
+
+	t = new_ready("/a.img,lun.1.path=/b.img,lun.1.ro=true");
+	for (i = 0; i < nitems(reads); i++) {
+		if (reads[i].len == 0) {
+			ATF_CHECK_EQ_MSG(0x52400, scsi_code(t, 0, CDB(0x5a, 0,
+			    reads[i].page, reads[i].subpage, 0, 0, 0, 0, 255),
+			    T_IN, 255), "page %02x", reads[i].page);
+			continue;
+		}
+		buf = scsi_in(t, 0, CDB(0x5a, 0, reads[i].page,
+		    reads[i].subpage, 0, 0, 0, 0, 255), 255);
+		ATF_CHECK_EQ(6 + reads[i].len, be16dec(&buf[0]));
+		ATF_CHECK_EQ(0, buf[2]);
+		ATF_CHECK_EQ(0x10, buf[3]);		/* DPOFUA, no WP */
+		ATF_CHECK_EQ(0, be32dec(&buf[4]));
+		ATF_CHECK_EQ_MSG(0, memcmp(&buf[8], &pages[reads[i].off],
+		    reads[i].len), "page %02x", reads[i].page);
+		ATF_CHECK_EQ(T_FILL, buf[8 + reads[i].len]);
+		check_residual(t, RESP_U, 255 - 8 - reads[i].len);
+	}
+
+	/* Default and saved values are the same after power on. */
+	for (pc = 2; pc <= 3; pc++)
+		ATF_CHECK_EQ(0, memcmp(mode_sense(t, pc) + 8, pages,
+		    sizeof(pages)));
+
+	/* WCE, RCD and SWP can be changed. */
+	buf = mode_sense(t, 1);
+	for (i = 8; i < MODE_LEN; i++) {
+		if (i == MODE_RW || i == MODE_CACHE || i == MODE_CONTROL ||
+		    i == MODE_RW + 1 || i == MODE_CACHE + 1 ||
+		    i == MODE_CONTROL + 1)
+			ATF_CHECK_EQ(pages[i - 8], buf[i]);
+		else if (i == MODE_CACHE + 2)
+			ATF_CHECK_EQ(0x05, buf[i]);
+		else if (i == MODE_CONTROL + 4)
+			ATF_CHECK_EQ(0x08, buf[i]);
+		else
+			ATF_CHECK_EQ_MSG(0, buf[i], "byte %zu", i);
+	}
+
+	/* The backend of LU 1 is read-only. */
+	buf = scsi_in(t, 1, CDB(0x5a, 0, 0x3f, 0, 0, 0, 0, 0, 255), 255);
+	ATF_CHECK_EQ(0x90, buf[3]);
+
+	/* The header tells the whole length. */
+	buf = scsi_in(t, 0, CDB(0x5a, 0, 0x3f, 0, 0, 0, 0, 0, 8), 8);
+	ATF_CHECK_EQ(MODE_LEN - 2, be16dec(&buf[0]));
+	ATF_CHECK_EQ(T_FILL, buf[8]);
+	check_residual(t, 0, 0);
+}
+
+/* 11.3.3 and 11.4 */
+ATF_TC_WITHOUT_HEAD(mode_select_10);
+ATF_TC_BODY(mode_select_10, tc)
+{
+	static const struct {
+		const char	*name;
+		uint8_t		off;	/* the byte that is wrong */
+		uint8_t		value;
+		uint8_t		len;
+		uint32_t	code;
+	} bad[] = {
+		{ "block descriptor",	7,	8,	MODE_LEN, 0x52600 },
+		{ "subpage format",	MODE_CACHE, 0x48, MODE_LEN, 0x52600 },
+		{ "unknown page",	MODE_CACHE, 0x02, MODE_LEN, 0x52600 },
+		{ "page length",	MODE_CACHE + 1, 0x13, MODE_LEN,
+		    0x52600 },
+		{ "TST",		MODE_CONTROL + 2, 0x20, MODE_LEN,
+		    0x52600 },
+		{ "busy timeout",	MODE_CONTROL + 9, 1, MODE_LEN,
+		    0x52600 },
+		{ "AWRE",		MODE_RW + 2, 0, MODE_LEN, 0x52600 },
+		{ "short header",	0, 0, 7, 0x51a00 },
+		{ "short page header",	0, 0, MODE_CACHE + 1, 0x51a00 },
+		{ "short page",		0, 0, MODE_LEN - 1, 0x51a00 },
+	};
+	uint8_t all[MODE_LEN], list[MODE_LEN];
+	const uint8_t *buf;
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	memcpy(all, mode_sense(t, 0), sizeof(all));
+
+	/* Clear WCE with a single page, for now only. */
+	memset(list, 0, sizeof(list));
+	memcpy(&list[8], &all[MODE_CACHE], 20);
+	list[8] &= ~0x80;			/* PS is reserved here */
+	list[10] = 0x01;			/* RCD */
+	ATF_CHECK_EQ(0, scsi_out(t, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0, 28),
+	    list, 28));
+	check_residual(t, 0, 0);
+	buf = mode_sense(t, 0);
+	ATF_CHECK_EQ(0x88, buf[MODE_CACHE]);
+	ATF_CHECK_EQ(0x01, buf[MODE_CACHE + 2]);
+	ATF_CHECK_EQ(0x04, mode_sense(t, 2)[MODE_CACHE + 2]);
+	ATF_CHECK_EQ(0x04, mode_sense(t, 3)[MODE_CACHE + 2]);
+	/* The other LU has its own pages. */
+	ATF_CHECK_EQ(0x04, scsi_in(t, 1, CDB(0x5a, 0, 0x08, 0, 0, 0, 0, 0,
+	    255), 255)[10]);
+
+	/* No list is no error.  SP saves the current values. */
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x55, 0x10), T_NONE, 0));
+	ATF_CHECK_EQ(0x04, mode_sense(t, 3)[MODE_CACHE + 2]);
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x55, 0x11), T_NONE, 0));
+	ATF_CHECK_EQ(0x01, mode_sense(t, 3)[MODE_CACHE + 2]);
+	ATF_CHECK_EQ(0x04, mode_sense(t, 2)[MODE_CACHE + 2]);
+
+	/* All pages at once.  SWP write protects the LU, 11.4.1.4. */
+	memcpy(list, all, sizeof(list));
+	list[MODE_CONTROL + 4] = 0x08;
+	ATF_CHECK_EQ(0, scsi_out(t, 0, CDB(0x55, 0x11, 0, 0, 0, 0, 0, 0,
+	    MODE_LEN), list, MODE_LEN));
+	buf = mode_sense(t, 3);
+	ATF_CHECK_EQ(0x90, buf[3]);
+	ATF_CHECK_EQ(0x04, buf[MODE_CACHE + 2]);
+	ATF_CHECK_EQ(0x08, buf[MODE_CONTROL + 4]);
+	ATF_CHECK(!lu_write_protected(t, 1));
+	ATF_CHECK_EQ(0, scsi_out(t, 0, CDB(0x55, 0x11, 0, 0, 0, 0, 0, 0,
+	    MODE_LEN), all, MODE_LEN));
+	ATF_CHECK(!lu_write_protected(t, 0));
+
+	/* A bad list changes nothing, not even the pages before the error. */
+	for (i = 0; i < nitems(bad); i++) {
+		memcpy(list, all, sizeof(list));
+		list[MODE_CACHE + 2] = 0x01;
+		if (bad[i].off != 0)
+			list[bad[i].off] = bad[i].value;
+		ATF_CHECK_EQ_MSG(bad[i].code, scsi_out(t, 0, CDB(0x55, 0x10, 0,
+		    0, 0, 0, 0, 0, bad[i].len), list, bad[i].len), "%s",
+		    bad[i].name);
+		ATF_CHECK_EQ_MSG(0, memcmp(mode_sense(t, 0), all, MODE_LEN),
+		    "%s", bad[i].name);
+	}
+
+	/* A page header of one byte.  The rest of the model's buffer is 55h. */
+	memset(t_mem(t, T_DATA), 0x55, 4096);
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x3b, 2, 0, 0, 0, 0, 0, 0x10, 0),
+	    T_OUT, 4096));
+	ATF_CHECK_EQ(0x51a00, scsi_out(t, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0,
+	    MODE_CACHE + 1), all, MODE_CACHE + 1));
+
+	/* No page format, and a list that is longer than any valid one */
+	ATF_CHECK_EQ(0x52400, scsi_out(t, 0, CDB(0x55, 0x00, 0, 0, 0, 0, 0, 0,
+	    MODE_LEN), all, MODE_LEN));
+	ATF_CHECK_EQ(0x52400, scsi_out(t, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0,
+	    0xff, 0xff), all, MODE_LEN));
+
+	/* The guest offers less than the CDB says. */
+	ATF_CHECK_EQ(0x51a00, scsi_out(t, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0,
+	    MODE_LEN), all, 28));
+	check_residual(t, RESP_O, MODE_LEN - 28);
+	ATF_CHECK_EQ(0, memcmp(mode_sense(t, 0), all, MODE_LEN));
+}
+
+/* 11.3.17 */
+ATF_TC_WITHOUT_HEAD(request_sense);
+ATF_TC_BODY(request_sense, tc)
+{
+	const uint8_t *buf;
+	struct tctx *t;
+
+	t = new_running("/a.img");
+
+	/* A REQUEST SENSE that fails keeps the unit attention. */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x03, 1, 0, 0, 252), T_IN,
+	    252));
+	buf = scsi_in(t, 0, CDB(0x03, 0, 0, 0, 252), 252);
+	ATF_CHECK_EQ(0x70, buf[0]);
+	ATF_CHECK_EQ(10, buf[7]);
+	ATF_CHECK_EQ(0x62900, sense_code(buf));
+	ATF_CHECK_EQ(T_FILL, buf[18]);
+	check_residual(t, RESP_U, 252 - 18);
+
+	/* It is reported once. */
+	buf = scsi_in(t, 0, CDB(0x03, 0, 0, 0, 252), 252);
+	ATF_CHECK_EQ(0x70, buf[0]);
+	ATF_CHECK_EQ(0, sense_code(buf));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+}
+
+ATF_TC_WITHOUT_HEAD(unit_attention);
+ATF_TC_BODY(unit_attention, tc)
+{
+	static const uint8_t luns[] = { 0, 3, 0x81, 0xb0, 0xc4, 0xd0 };
+	struct tctx *t;
+	size_t i;
+
+	t = new_running("/a.img,lun.3.path=/b.img");
+	for (i = 0; i < nitems(luns); i++) {
+		(void)scsi_in(t, luns[i], CDB(0x12, 0, 0, 0, 36), 36);
+		/* An opcode that the LU does not have is refused as such. */
+		ATF_CHECK_EQ(0x52000, scsi_code(t, luns[i], CDB(0xff), T_NONE,
+		    0));
+		ATF_CHECK_EQ_MSG(0x62900, test_unit_ready(t, luns[i]),
+		    "lun %#x", luns[i]);
+		ATF_CHECK_EQ(luns[i] == 0xb0 ? 0x20403 : 0,
+		    test_unit_ready(t, luns[i]));
+	}
+
+	/* A command with a bad field reports it as well and does not run. */
+	t = new_running("/a.img");
+	ATF_CHECK_EQ(0x62900, scsi_code(t, 0, CDB(0x5a, 0, 0x02, 0, 0, 0, 0, 0,
+	    255), T_IN, 255));
+	check_residual(t, RESP_U, 255);
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x5a, 0, 0x02, 0, 0, 0, 0, 0,
+	    255), T_IN, 255));
+}
+
+ATF_TC_WITHOUT_HEAD(sense_codes);
+ATF_TC_BODY(sense_codes, tc)
+{
+	/* READ, WRITE and the other commands that are not implemented yet */
+	static const uint8_t later[] = {
+		0x08, 0x0a, 0x28, 0x2a, 0x88, 0x8a, 0x35, 0x91, 0x42, 0x2f,
+		0x34, 0x1b
+	};
+	struct tctx *t;
+	size_t i;
+
+	t = new_running("/a.img");
+	ATF_CHECK_EQ(0x52500, test_unit_ready(t, 5));
+	ATF_CHECK_EQ(0x62900, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0x52000, scsi_code(t, 0, CDB(0xff), T_NONE, 0));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x5a, 0, 0x3e, 0, 0, 0, 0, 0,
+	    255), T_IN, 255));
+	for (i = 0; i < nitems(later); i++)
+		ATF_CHECK_EQ_MSG(0x52000, scsi_code(t, 0, CDB(later[i]),
+		    T_NONE, 0), "opcode %02x", later[i]);
+}
+
+/* SPC: how a device answers for an LU that it does not have */
+ATF_TC_WITHOUT_HEAD(absent_lun);
+ATF_TC_BODY(absent_lun, tc)
+{
+	static const uint8_t luns[] = { 0, 5, 8, 0x7f, 0x80, 0xd1, 0xff };
+	const uint8_t *buf;
+	struct tctx *t;
+	size_t i;
+
+	t = new_running("lun.2.path=/a.img");
+	for (i = 0; i < nitems(luns); i++) {
+		buf = scsi_in(t, luns[i], CDB(0x12, 0, 0, 0, 36), 36);
+		ATF_CHECK_EQ(0x7f, buf[0]);
+		ATF_CHECK_EQ(0x06, buf[2]);
+		ATF_CHECK_EQ(31, buf[4]);
+		ATF_CHECK_EQ(0x52500, scsi_code(t, luns[i], CDB(0x12, 1, 0, 0,
+		    255), T_IN, 255));
+		buf = scsi_in(t, luns[i], CDB(0x03, 0, 0, 0, 18), 18);
+		ATF_CHECK_EQ(0x52500, sense_code(buf));
+		ATF_CHECK_EQ(0x52500, test_unit_ready(t, luns[i]));
+		ATF_CHECK_EQ(0x52500, scsi_code(t, luns[i], CDB(0xff), T_NONE,
+		    0));
+		ATF_CHECK_EQ(0x52500, scsi_code(t, luns[i], CDB(0x25), T_IN,
+		    8));
+	}
+	/* A guest finds LU 2 through LUN 0. */
+	buf = scsi_in(t, 0, CDB(0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 255), 255);
+	ATF_CHECK_EQ(8, be32dec(&buf[0]));
+	ATF_CHECK_EQ(2ull << 48, be64dec(&buf[8]));
+	ATF_CHECK_EQ(0x52500, scsi_code(t, 5, CDB(0xa0, 0, 0, 0, 0, 0, 0, 0, 0,
+	    255), T_IN, 255));
+}
+
+/* 10.8.5, without the commands of RPMB and those that come later */
+ATF_TC_WITHOUT_HEAD(wlun_filter);
+ATF_TC_BODY(wlun_filter, tc)
+{
+	static const uint8_t opcodes[] = {
+		0x00, 0x03, 0x04, 0x08, 0x0a, 0x12, 0x1b, 0x1d, 0x25, 0x28,
+		0x2a, 0x2f, 0x34, 0x35, 0x3b, 0x42, 0x55, 0x5a, 0x88, 0x8a,
+		0x9e, 0xa0, 0xa2, 0xb5
+	};
+	static const struct {
+		uint8_t	lun;
+		uint8_t	listed;		/* besides 00h, 03h and 12h */
+	} wluns[] = {
+		{ 0x81, 0xa0 }, { 0xb0, 0 }, { 0xc4, 0 }, { 0xd0, 0x04 }
+	};
+	struct tctx *t;
+	size_t i, j;
+	uint8_t op;
+	bool listed;
+
+	t = new_running("/a.img");
+	ATF_CHECK_EQ(0x52000, scsi_code(t, 0xd0, CDB(0x28, 0, 0, 0, 0, 0, 0, 0,
+	    1), T_IN, 4096));
+	ATF_CHECK_EQ(0x1e, scsi_in(t, 0xb0, CDB(0x12, 0, 0, 0, 36), 36)[0]);
+	ATF_CHECK_EQ(0x1e, scsi_in(t, 0xc4, CDB(0x12, 0, 0, 0, 36), 36)[0]);
+	ATF_CHECK(test_unit_ready(t, 0xb0) != 0);
+	/* No boot LU is set, so this is not only the unit attention. */
+	ATF_CHECK(test_unit_ready(t, 0xb0) != 0);
+
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(wluns); i++) {
+		for (j = 0; j < nitems(opcodes); j++) {
+			op = opcodes[j];
+			listed = op == 0x00 || op == 0x03 || op == 0x12 ||
+			    (wluns[i].listed != 0 && op == wluns[i].listed);
+			ATF_CHECK_EQ_MSG(!listed, scsi_code(t, wluns[i].lun,
+			    CDB(op), T_NONE, 0) == 0x52000,
+			    "lun %02x, opcode %02x", wluns[i].lun, op);
+		}
+	}
+}
+
+/* 10.7.2.1 */
+ATF_TC_WITHOUT_HEAD(residual);
+ATF_TC_BODY(residual, tc)
+{
+	const uint8_t *buf;
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	(void)scsi_in(t, 0, CDB(0x12, 0, 0, 0, 255), 255);
+	check_residual(t, RESP_U, 219);
+
+	/* EDTL is smaller than the data, then than the allocation length. */
+	buf = scsi_in(t, 0, CDB(0x12, 0, 0, 0, 255), 10);
+	ATF_CHECK_EQ(0x02, buf[7]);
+	ATF_CHECK_EQ('H', buf[9]);
+	ATF_CHECK_EQ(T_FILL, buf[12]);
+	check_residual(t, RESP_O, 26);
+	(void)scsi_in(t, 0, CDB(0x12, 0, 0, 0, 20), 16);
+	check_residual(t, RESP_O, 4);
+	/* The allocation length is smaller than EDTL. */
+	buf = scsi_in(t, 0, CDB(0x12, 0, 0, 0, 20), 36);
+	ATF_CHECK_EQ(T_FILL, buf[20]);
+	check_residual(t, RESP_U, 16);
+
+	/* An allocation length of 0 is no error. */
+	buf = scsi_in(t, 0, CDB(0x12), 36);
+	ATF_CHECK_EQ(T_FILL, buf[0]);
+	check_residual(t, RESP_U, 36);
+
+	/* Without the R flag nothing is sent. */
+	memset(t_mem(t, T_DATA), T_FILL, 36);
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x12, 0, 0, 0, 36), T_NONE, 36));
+	ATF_CHECK_EQ(T_FILL, *(uint8_t *)t_mem(t, T_DATA));
+	check_residual(t, RESP_O, 36);
+
+	/* A command without data, and one that fails */
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x00), T_IN, 512));
+	check_residual(t, RESP_U, 512);
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	check_residual(t, 0, 0);
+	ATF_CHECK_EQ(0x52000, scsi_code(t, 0, CDB(0xff), T_OUT, 512));
+	check_residual(t, RESP_U, 512);
+}
+
+/* 11.3.23 */
+ATF_TC_WITHOUT_HEAD(send_diagnostic);
+ATF_TC_BODY(send_diagnostic, tc)
+{
+	struct tctx *t;
+
+	t = new_running("/a.img");
+	ATF_CHECK_EQ(0x62900, scsi_code(t, 0, CDB(0x1d, 0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x1d, 0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x1d, 0x07), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x1d, 0x00), T_NONE, 0));
+	/* Other self tests and diagnostic pages */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x1d, 0x20), T_NONE, 0));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x1d, 0x10, 0, 0, 8), T_OUT,
+	    8));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x1d, 0x10, 0, 1, 0), T_OUT,
+	    256));
+}
+
+/* 11.3.28.  The model has no firmware update, so mode 0Eh is refused. */
+ATF_TC_WITHOUT_HEAD(write_buffer);
+ATF_TC_BODY(write_buffer, tc)
+{
+	struct tctx *t;
+	int mode;
+
+	t = new_ready("/a.img,ro");
+	memset(t_mem(t, T_DATA), 0x55, 4096);
+	for (mode = 0; mode < 0x20; mode++) {
+		ATF_CHECK_EQ_MSG(mode == 0x02 ? 0 : 0x52400, scsi_code(t, 0,
+		    CDB(0x3b, mode, 0, 0, 0, 0, 0, 0x10, 0), T_OUT, 4096),
+		    "mode %02x", mode);
+		check_residual(t, mode == 0x02 ? 0 : RESP_U,
+		    mode == 0x02 ? 0 : 4096);
+	}
+	/* Buffer 0 has 4096 bytes. */
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x3b, 2, 0, 0, 0x10, 0, 0, 0, 0),
+	    T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x3b, 2, 0, 0, 0x0f, 0, 0, 1, 0),
+	    T_OUT, 256));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x3b, 2, 0, 0, 0x0f, 1, 0, 1,
+	    0), T_OUT, 256));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x3b, 2, 0, 0xff, 0xff, 0xff,
+	    0xff, 0xff, 0xff), T_OUT, 4096));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x3b, 2, 1, 0, 0, 0, 0, 0,
+	    4), T_OUT, 4));
+	/* The guest offers less than the CDB says. */
+	ATF_CHECK_EQ(0x51a00, scsi_code(t, 0, CDB(0x3b, 2, 0, 0, 0, 0, 0, 1,
+	    0), T_OUT, 64));
+	check_residual(t, RESP_O, 256 - 64);
+}
+
+/*
+ * 11.3.18 and 12.2.3.4.  Nothing writes the zeros yet, so a valid command
+ * ends with 3/31/01 (FORMAT COMMAND FAILED).
+ */
+ATF_TC_WITHOUT_HEAD(format_unit);
+ATF_TC_BODY(format_unit, tc)
+{
+	uint8_t list[MODE_LEN];
+	struct tctx *t;
+
+	t = new_running("/a.img,lun.1.path=/b.img");
+	ATF_CHECK_EQ(0x62900, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x62900, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x33101, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	/* CMPLST and LONGLIST are ignored. */
+	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04, 0x28), T_NONE, 0));
+	/* FMTPINFO, FMTDATA, DEFECT LIST FORMAT and the vendor byte */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x40), T_NONE, 0));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x80), T_NONE, 0));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x10), T_OUT, 4));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0xd0, CDB(0x04, 0, 1), T_NONE, 0));
+
+	/* SWP protects LU 1, and by that the whole device. */
+	memcpy(list, mode_sense(t, 0), sizeof(list));
+	list[MODE_CONTROL + 4] = 0x08;
+	(void)test_unit_ready(t, 1);
+	ATF_CHECK_EQ(0, scsi_out(t, 1, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0,
+	    MODE_LEN), list, MODE_LEN));
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 1, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+
+	/* So does a read-only backend. */
+	t = new_ready("/a.img,lun.6.path=/b.img,lun.6.ro=true");
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 6, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+/* A command whose data buffer is bad has no response UPIU. */
+ATF_TC_WITHOUT_HEAD(scsi_bad_buffer);
+ATF_TC_BODY(scsi_bad_buffer, tc)
+{
+	static const struct {
+		uint8_t	cdb[16];
+		int	dir;
+	} cmds[] = {
+		{ { 0x12, 0, 0, 0, 36 }, T_IN },
+		{ { 0x3b, 2, 0, 0, 0, 0, 0, 0, 36 }, T_OUT },
+	};
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(cmds); i++) {
+		/* An address with bit 0 set */
+		t_cdb(t, 5, 0, cmds[i].cdb, cmds[i].dir, T_DATA + 1, 36);
+		t_ring(t, 1u << 5);
+		check_completed(t, 5, 0x02);
+		/* The PRDT ends too early. */
+		t_cdb(t, 5, 0, cmds[i].cdb, cmds[i].dir, T_DATA, 36);
+		t_prdt(t, 5, 1, T_DATA, 32, 0);
+		t_ring(t, 1u << 5);
+		check_completed(t, 5, 0x03);
+		/* No guest memory */
+		t_cdb(t, 5, 0, cmds[i].cdb, cmds[i].dir, T_MEM_SIZE, 36);
+		t_ring(t, 1u << 5);
+		ATF_CHECK((t_rd(t, 0x20) & (1u << 17)) != 0);
+		check_unanswered(t, 5);
+		t_wr(t, 0x34, 0);
+		t_up(t);
+	}
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+}
+
+/* A guest that writes the exact length of the buffer into the PRDT entry */
+ATF_TC_WITHOUT_HEAD(inquiry_low_bits);
+ATF_TC_BODY(inquiry_low_bits, tc)
+{
+	static const uint8_t cdbs[][16] = {
+		{ 0x12, 1, 0x00, 0, 255 },
+		{ 0x12, 0, 0, 0, 255 },
+	};
+	static const uint8_t lens[] = { 5, 6, 7, 33, 34, 35, 253, 254, 255 };
+	uint8_t want[256];
+	struct tctx *t;
+	uint8_t *buf;
+	size_t c, i, n, size;
+
+	t = new_ready("/a.img");
+	for (c = 0; c < nitems(cdbs); c++) {
+		memcpy(want, scsi_in(t, 0, cdbs[c], sizeof(want)),
+		    sizeof(want));
+		for (i = 0; i < 2 * nitems(lens); i++) {
+			n = lens[i / 2];
+			/* The second time guest memory ends after it. */
+			size = i % 2 == 0 ? sizeof(want) : roundup2(n, 4);
+			buf = memset(t_mem(t, T_MEM_SIZE - size), T_FILL, size);
+			t_cdb(t, 5, 0, cdbs[c], T_IN, T_MEM_SIZE - size, n);
+			prdt_of(t, 5)->data_byte_count = n - 1;
+			t_ring(t, 1u << 5);
+			check_completed(t, 5, 0);
+			ATF_CHECK_EQ_MSG(0, memcmp(want, buf, n),
+			    "cdb %zu, %zu bytes", c, n);
+			for (; n < size; n++)
+				ATF_CHECK_EQ(T_FILL, buf[n]);
+		}
+	}
+}
+
+/* 10.7.10.1: a response without a data segment */
+ATF_TC_WITHOUT_HEAD(command_set_type);
+ATF_TC_BODY(command_set_type, tc)
+{
+	const struct ufshci_cmd_response_upiu *resp;
+	struct ufshci_upiu_header *req;
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	t_cdb(t, 5, 0, CDB(0x12, 0, 0, 0, 36), T_IN, T_DATA, 36);
+	req = t_mem(t, (uint64_t)t_utrd(t, 5)->
+	    utp_command_descriptor_base_address);
+	req->cmd_set_type = 1;
+	req->iid = 3;
+	memset(t_mem(t, T_DATA), T_FILL, 36);
+	t_ring(t, 1u << 5);
+	check_completed(t, 5, 0);
+	resp = (const void *)t_resp(t, 5);
+	ATF_CHECK_EQ(0x21, resp->header.trans_type);
+	ATF_CHECK_EQ(1, resp->header.cmd_set_type);
+	ATF_CHECK_EQ(3, resp->header.iid);
+	ATF_CHECK_EQ(0x01, resp->header.response);	/* Target Failure */
+	ATF_CHECK_EQ(0, resp->header.data_segment_length);
+	ATF_CHECK_EQ(T_FILL, *(uint8_t *)t_mem(t, T_DATA));
+}
+
+/*
+ * Tables 14-4 and 14-10 to 14-13 for two LUs.  The size of LU 3 is not a
+ * multiple of 4 MB, and its backend cannot delete.
+ */
+ATF_TC_WITHOUT_HEAD(desc_two_lus);
+ATF_TC_BODY(desc_two_lus, tc)
+{
+	struct t_disk a = { .path = "/a.img", .size = 64ll * 1024 * 1024,
+	    .sectsz = 512, .candelete = true };
+	struct t_disk b = { .path = "/b.img",
+	    .size = 8ll * 1024 * 1024 + 4096 * 10 + 512, .sectsz = 4096 };
+	const struct {
+		uint8_t		lun;
+		uint64_t	blocks;
+		uint8_t		provisioning;
+	} lus[] = {
+		{ 0, 64ll * 1024 * 1024 / 4096, 0x02 },
+		{ 3, 8ll * 1024 * 1024 / 4096 + 10, 0x00 },
+	};
+	const uint8_t *desc, *unit;
+	struct tctx *t;
+	uint64_t capacity, units, unit_size;
+	size_t i;
+	int lun;
+
+	t_disk(&a);
+	t_disk(&b);
+	t = new_running("/a.img,lun.3.path=/b.img");
+
+	desc = read_desc(t, UFSHCI_DESC_TYPE_DEVICE, 0);
+	ATF_REQUIRE(desc != NULL);
+	ATF_CHECK_EQ(2, desc[DEV_OFF(bNumberLU)]);
+	ATF_CHECK_EQ(4, desc[DEV_OFF(bNumberWLU)]);
+
+	for (lun = 0; lun < 8; lun++) {
+		desc = read_desc(t, UFSHCI_DESC_TYPE_UNIT, lun);
+		ATF_REQUIRE(desc != NULL);
+		ATF_CHECK_EQ(lun == 0 || lun == 3, desc[UNIT_OFF(bLUEnable)]);
+	}
+	for (i = 0; i < nitems(lus); i++) {
+		desc = read_desc(t, UFSHCI_DESC_TYPE_UNIT, lus[i].lun);
+		ATF_REQUIRE(desc != NULL);
+		ATF_CHECK_EQ(12, desc[UNIT_OFF(bLogicalBlockSize)]);
+		ATF_CHECK_EQ(lus[i].blocks,
+		    be64dec(&desc[UNIT_OFF(qLogicalBlockCount)]));
+		/* 13.4.12: they are equal until the capacity is changed. */
+		ATF_CHECK_EQ(lus[i].blocks,
+		    be64dec(&desc[UNIT_OFF(qPhyMemResourceCount)]));
+		/* In logical blocks, each block can be erased on its own. */
+		ATF_CHECK_EQ(1, be32dec(&desc[UNIT_OFF(dEraseBlockSize)]));
+		ATF_CHECK_EQ(lus[i].provisioning,
+		    desc[UNIT_OFF(bProvisioningType)]);
+		/* 13.2.3: the last LBA of READ CAPACITY is one less. */
+		(void)test_unit_ready(t, lus[i].lun);
+		ATF_CHECK_EQ(lus[i].blocks - 1,
+		    be32dec(scsi_in(t, lus[i].lun, CDB(0x25), 8)));
+	}
+
+	desc = read_desc(t, UFSHCI_DESC_TYPE_GEOMETRY, 0);
+	ATF_REQUIRE(desc != NULL);
+	unit_size = 512ull * be32dec(&desc[GEO_OFF(dSegmentSize)]) *
+	    desc[GEO_OFF(bAllocationUnitSize)];
+	ATF_CHECK_EQ(4 * 1024 * 1024, unit_size);
+	capacity = 512 * be64dec(&desc[GEO_OFF(qTotalRawDeviceCapacity)]);
+
+	/* dNumAllocUnits of 13.2.3 rounds up.  All LUs fit in the capacity. */
+	desc = read_desc(t, UFSHCI_DESC_TYPE_CONFIGURATION, 0);
+	ATF_REQUIRE(desc != NULL);
+	units = 0;
+	for (i = 0; i < nitems(lus); i++) {
+		unit = &desc[0x16 + lus[i].lun * 0x1a];
+		ATF_CHECK_EQ(1, unit[0]);		/* bLUEnable */
+		ATF_CHECK_EQ(howmany(lus[i].blocks * 4096, unit_size),
+		    be32dec(&unit[4]));
+		ATF_CHECK_EQ(12, unit[9]);		/* bLogicalBlockSize */
+		ATF_CHECK_EQ(lus[i].provisioning, unit[10]);
+		units += be32dec(&unit[4]);
+	}
+	ATF_CHECK_EQ(16 + 3, units);
+	ATF_CHECK_EQ(units * unit_size, capacity);
 }
 
 ATF_TP_ADD_TCS(tp)
@@ -3484,7 +4772,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, query_index_selector);
 	ATF_TP_ADD_TC(tp, query_errors);
 	ATF_TP_ADD_TC(tp, query_reset);
-	ATF_TP_ADD_TC(tp, command_unsupported);
 	ATF_TP_ADD_TC(tp, reject_upiu);
 	ATF_TP_ADD_TC(tp, slot_ownership);
 	ATF_TP_ADD_TC(tp, task_outcomes);
@@ -3519,6 +4806,31 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, prdt_high_memory);
 	ATF_TP_ADD_TC(tp, prdt_reset);
 	ATF_TP_ADD_TC(tp, prdt_65535);
+
+	ATF_TP_ADD_TC(tp, desc_read_only);
+	ATF_TP_ADD_TC(tp, cfg_paths);
+	ATF_TP_ADD_TC(tp, two_devices);
+	ATF_TP_ADD_TC(tp, inquiry);
+	ATF_TP_ADD_TC(tp, inquiry_long_serial);
+	ATF_TP_ADD_TC(tp, read_capacity_10);
+	ATF_TP_ADD_TC(tp, read_capacity_16);
+	ATF_TP_ADD_TC(tp, report_luns);
+	ATF_TP_ADD_TC(tp, allocation_length_max);
+	ATF_TP_ADD_TC(tp, mode_sense_10);
+	ATF_TP_ADD_TC(tp, mode_select_10);
+	ATF_TP_ADD_TC(tp, request_sense);
+	ATF_TP_ADD_TC(tp, unit_attention);
+	ATF_TP_ADD_TC(tp, sense_codes);
+	ATF_TP_ADD_TC(tp, absent_lun);
+	ATF_TP_ADD_TC(tp, wlun_filter);
+	ATF_TP_ADD_TC(tp, residual);
+	ATF_TP_ADD_TC(tp, send_diagnostic);
+	ATF_TP_ADD_TC(tp, write_buffer);
+	ATF_TP_ADD_TC(tp, format_unit);
+	ATF_TP_ADD_TC(tp, scsi_bad_buffer);
+	ATF_TP_ADD_TC(tp, inquiry_low_bits);
+	ATF_TP_ADD_TC(tp, command_set_type);
+	ATF_TP_ADD_TC(tp, desc_two_lus);
 
 	return (atf_no_error());
 }

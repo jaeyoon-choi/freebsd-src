@@ -24,7 +24,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd December 22, 2026
+.Dd December 24, 2026
 .Dt BHYVE_CONFIG 5
 .Os
 .Sh NAME
@@ -780,6 +780,49 @@ Name of a
 device to pass through.
 .It Va rom Ta path Ta Ta
 ROM file of the device which will be executed by OVMF to init the device.
+.El
+.Ss UFS Controller Settings
+A UFS controller has one UFS device with one to eight logical units.
+Each logical unit stores its block device settings in a node named
+.Dq lun. Ns Va N
+under the controller's device node.
+.Va N
+is the number of the logical unit from 0 to 7.
+For example,
+.Va pci.0.4.0.lun.1.path
+is the backing store of logical unit 1.
+A configuration should always have logical unit 0, because a
+.Fx
+guest finds the other logical units only when logical unit 0 exists.
+The path and the block device options of
+.Fl s
+in
+.Xr bhyve 8
+are stored in the node of logical unit 0.
+.Pp
+The logical block size is 4096 bytes.
+The sector size of a backing store must not be larger.
+The end of a backing store that does not fill a logical block is not used.
+.Pp
+In addition, each controller supports the following settings:
+.Bl -column "pcireg.*" "integer" "generated"
+.It Sy Name Ta Sy Format Ta Sy Default Ta Sy Description
+.It Va ser Ta string Ta generated Ta
+Serial number of the UFS device with up to 126 characters.
+All logical units of the device report the same serial number, so
+.Fx
+makes a
+.Pa /dev/diskid
+name for only one of them.
+A default serial number is generated using a hash of the name of the virtual
+machine and the device's PCI address.
+.It Va pcireg.* Ta integer Ta Ta
+Values of PCI register.
+.Bl -column "device" "Default"
+.It Sy Name Ta Sy Default
+.It Va vendor Ta 0xfb5d
+.It Va device Ta 0x0f50
+.El
 .El
 .Ss VirtIO 9p Settings
 Each VirtIO 9p device exposes a single filesystem from a host path.

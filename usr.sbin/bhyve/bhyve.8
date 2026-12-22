@@ -26,7 +26,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd December 22, 2026
+.Dd December 24, 2026
 .Dt BHYVE 8
 .Os
 .Sh NAME
@@ -1192,6 +1192,64 @@ Revision number with maximum 8 characters.
 .It Cm model
 Model number with maximum 40 characters.
 .El
+.Ss UFS device backends
+.Bl -bullet
+.Sm off
+.It
+.Ar path
+.Op Cm \&, Ar block-device-options
+.Op Cm ,ser= Ar #
+.Sm on
+.El
+.Pp
+The path is the backing store of logical unit 0.
+The options are those of the block storage device backends, and:
+.Bl -tag -width 10n
+.It Cm ser
+Serial number of the UFS device with maximum 126 characters.
+.El
+.Pp
+Logical units 1 to 7 are configured with the
+.Va lun.N
+variables described in
+.Xr bhyve_config 5 .
+.Pp
+The controller has the PCI vendor ID 0xfb5d and the device ID 0x0f50.
+A guest whose driver supports only the IDs of other controllers does not find
+the device.
+The
+.Va pcireg.*
+variables described in
+.Xr bhyve_config 5
+change the IDs.
+A
+.Fx
+guest whose
+.Xr ufshci 4
+driver does not support the IDs of this device finds it when
+.Va pcireg.vendor
+is 0x1b36 and
+.Va pcireg.device
+is 0x0013.
+.Pp
+The logical block size is always 4096 bytes, and the
+.Cm sectorsize
+option does not change it.
+A disk image that was partitioned with a sector size of 512 bytes
+cannot be used without partitioning it again.
+.Pp
+The UEFI firmware of the
+.Pa edk2-bhyve
+package cannot boot from a UFS disk.
+.Xr bhyveload 8
+cannot boot from a disk that was partitioned with a sector size of 4096 bytes
+either.
+.Pp
+The device does not support firmware updates, purge, or the commands of the
+replay protected memory block (RPMB) well-known logical unit.
+Mode pages and device settings that a guest saves are lost when
+.Nm
+exits, which it also does when the guest reboots.
 .Ss HD Audio device backends
 .Bl -bullet
 .It
@@ -1407,6 +1465,14 @@ bhyve -c 2 -m 4g -w -H \\
   -s 31,lpc -l com1,stdio \\
   -l bootrom,/usr/local/share/uefi-firmware/BHYVE_UEFI_CODE.fd,BHYVE_UEFI_VARS.fd \\
    uefivm
+.Ed
+.Pp
+Run a virtual machine with a UFS device that has two logical units.
+The path of the second one is set with a configuration variable:
+.Bd -literal -offset indent
+bhyve -c 2 -s 0,hostbridge -s 1,lpc -s 2,ufshci,/my/image \\
+  -o pci.0.2.0.lun.1.path=/my/image2 \\
+  -l com1,stdio -H -P -m 1G vm1
 .Ed
 .Pp
 To create a configuration file

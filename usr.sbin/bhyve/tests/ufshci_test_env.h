@@ -42,6 +42,21 @@ struct tctx {
 	int		norder;
 };
 
+/*
+ * A fake disk image.  A path that has none is a 64 MiB disk with 512-byte
+ * sectors that is writable and can delete.
+ */
+struct t_disk {
+	const char	*path;
+	off_t		size;		/* 0: it cannot be opened */
+	int		sectsz;
+	bool		ro;		/* the file has no write permission */
+	bool		candelete;
+	char		ident[32];	/* of blockif_open(), set by the fake */
+	int		bootindex;	/* the same, -1 for none */
+};
+
+void	t_disk(struct t_disk *);
 struct tctx *t_new(const char *opts);	/* pe_init only; NULL when it fails */
 /* Sets HCE, starts the link, and sets up the lists, the run bits, and IE. */
 void	t_up(struct tctx *);
@@ -86,6 +101,7 @@ int	timer_msecs(void);		/* 0 when no timer is armed */
 void	timer_fire_late(void);
 int	timer_starts(void);			/* starts since the last call */
 int	timer_period(void);			/* also of a stopped timer */
+int	timer_count(void);			/* created and not deleted */
 void	timer_fail(void);			/* no timer can be created */
 
 #endif /* _UFSHCI_TEST_ENV_H_ */

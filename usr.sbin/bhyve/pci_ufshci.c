@@ -169,6 +169,12 @@ static const struct config_option_set pci_ufshci_config_option_set = {
 };
 CONFIG_OPTION_SET(pci_ufshci_config_option_set);
 
+static const struct config_option_set pci_ufshci_lun_config_option_set = {
+	.prefix = "pci.B.S.F.lun.N.",
+	.base = &blockif_config_option_set,
+};
+CONFIG_OPTION_SET(pci_ufshci_lun_config_option_set);
+
 static void
 pci_ufshci_init_regs(struct pci_ufshci_softc *sc)
 {
@@ -991,6 +997,44 @@ pci_ufshci_read(struct pci_devinst *pi, int baridx, uint64_t offset, int size)
 	return (0);
 }
 
+struct pci_devinst *
+ufshci_devinst(struct pci_ufshci_softc *sc)
+{
+
+	return (sc->pi);
+}
+
+/*
+ * The path and the options of "bhyve -s" belong to LU 0, except those of the
+ * device.
+ */
+static int
+pci_ufshci_legacy_config(nvlist_t *nvl, const char *opts)
+{
+	nvlist_t *lun_nvl;
+	const char *name;
+	size_t i;
+	int error;
+
+	if (opts == NULL)
+		return (0);
+	lun_nvl = create_relative_config_node(nvl, "lun.0");
+	if (lun_nvl == NULL)
+		return (-1);
+	error = blockif_legacy_config(lun_nvl, opts);
+	if (error != 0)
+		return (error);
+	for (i = 0; i < nitems(pci_ufshci_config_options); i++) {
+		name = pci_ufshci_config_options[i].name;
+		if (!nvlist_exists_string(lun_nvl, name))
+			continue;
+		set_config_value_node(nvl, name,
+		    nvlist_get_string(lun_nvl, name));
+		nvlist_free_string(lun_nvl, name);
+	}
+	return (0);
+}
+
 /* Without "ser" the serial number depends on the VM and the PCI location. */
 static void
 pci_ufshci_default_serial(struct pci_devinst *pi, nvlist_t *nvl)
@@ -1077,6 +1121,7 @@ fail:
 static const struct pci_devemu pci_de_ufshci = {
 	.pe_emu =	"ufshci",
 	.pe_init =	pci_ufshci_init,
+	.pe_legacy_config = pci_ufshci_legacy_config,
 	.pe_barwrite =	pci_ufshci_write,
 	.pe_barread =	pci_ufshci_read,
 };

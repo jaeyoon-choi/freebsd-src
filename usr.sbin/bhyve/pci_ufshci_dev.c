@@ -8,7 +8,6 @@
 /* UFS device emulation: takes request UPIUs and answers them. */
 
 #include <sys/param.h>
-#include <sys/endian.h>
 
 #include <errno.h>
 #include <pthread.h>
@@ -16,20 +15,68 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <cam/scsi/scsi_all.h>
-
 #include "config.h"
 #include "debug.h"
+#include "pci_emul.h"
 #include "pci_ufshci.h"
 
 /* Basic Header Status of a REJECT UPIU, UFS 2.2 section 10.7.10.1 */
 #define	UFS_REJECT_STATUS_OFFSET	12
 #define	UFS_REJECT_INVALID_TYPE		0x01
 
+/* Adds the LUs that have a node "lun.N".  Returns 0 or an errno value. */
+static int
+ufs_dev_add_lus(struct ufs_dev *dev, nvlist_t *nvl)
+{
+	const struct pci_devinst *pi = ufshci_devinst(dev->sc);
+	nvlist_t *luns[UFS_MAX_LU] = { NULL };
+	nvlist_t *lun_nvl;
+	const char *name;
+	void *cookie;
+	int error, lun, type;
+
+	lun_nvl = find_relative_config_node(nvl, "lun");
+	if (lun_nvl == NULL) {
+		EPRINTLN("ufshci: pci.%d.%d.%d has no logical unit, set "
+		    "lun.0.path or add a path to the -s option", pi->pi_bus,
+		    pi->pi_slot, pi->pi_func);
+		return (EINVAL);
+	}
+
+	cookie = NULL;
+	while ((name = nvlist_next(lun_nvl, &type, &cookie)) != NULL) {
+		lun = name[0] - '0';
+		if (lun < 0 || lun >= UFS_MAX_LU || name[1] != '\0') {
+			EPRINTLN("ufshci: pci.%d.%d.%d.lun.%s: "
+			    "the number is not in the range 0 to %d",
+			    pi->pi_bus, pi->pi_slot, pi->pi_func, name,
+			    UFS_MAX_LU - 1);
+			return (EINVAL);
+		}
+		if (type != NV_TYPE_NVLIST) {
+			EPRINTLN("ufshci: pci.%d.%d.%d.lun.%s is not a node, "
+			    "set lun.%s.path", pi->pi_bus, pi->pi_slot,
+			    pi->pi_func, name, name);
+			return (EINVAL);
+		}
+		luns[lun] = find_relative_config_node(lun_nvl, name);
+	}
+	for (lun = 0; lun < UFS_MAX_LU; lun++) {
+		if (luns[lun] == NULL)
+			continue;
+		error = ufs_scsi_add_lu(dev, lun, luns[lun]);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
 struct ufs_dev *
 ufs_dev_create(struct pci_ufshci_softc *sc, nvlist_t *nvl)
 {
+	const struct pci_devinst *pi = ufshci_devinst(sc);
 	struct ufs_dev *dev;
+	int error;
 
 	dev = calloc(1, sizeof(*dev));
 	if (dev == NULL)
@@ -37,13 +84,22 @@ ufs_dev_create(struct pci_ufshci_softc *sc, nvlist_t *nvl)
 	dev->sc = sc;
 	if (strlcpy(dev->serial, get_config_value_node(nvl, "ser"),
 	    sizeof(dev->serial)) >= sizeof(dev->serial)) {
-		EPRINTLN("ufshci: ser is longer than %d characters",
+		EPRINTLN("ufshci: pci.%d.%d.%d.ser is longer than %d "
+		    "characters", pi->pi_bus, pi->pi_slot, pi->pi_func,
 		    UFS_SERIAL_LEN);
 		free(dev);
 		errno = EINVAL;
 		return (NULL);
 	}
 	pthread_mutex_init(&dev->mtx, NULL);
+	ufs_scsi_init(dev);
+	error = ufs_dev_add_lus(dev, nvl);
+	if (error != 0) {
+		/* bhyve exits, which also closes the disks. */
+		free(dev);
+		errno = error;
+		return (NULL);
+	}
 	ufs_query_init(dev);
 	return (dev);
 }
@@ -103,36 +159,6 @@ ufs_dev_reject(struct ufs_task *t)
 	resp->iid = req->iid;
 	resp->response = UFSHCI_RESPONSE_CODE_TARGET_FAILURE;
 	t->resp[UFS_REJECT_STATUS_OFFSET] = UFS_REJECT_INVALID_TYPE;
-}
-
-/* There are no logical units yet. */
-void
-ufs_scsi_submit(struct ufs_dev *dev, struct ufs_task *t)
-{
-	const struct ufshci_upiu_header *req = (const void *)t->req;
-	struct ufshci_cmd_response_upiu *resp;
-	struct scsi_sense_data_fixed *sense;
-	const uint16_t len = sizeof(resp->sense_data_len) +
-	    sizeof(resp->sense_data);
-
-	resp = ufs_dev_response(t, UFSHCI_UPIU_TRANSACTION_CODE_RESPONSE);
-	resp->header.lun = req->lun;
-	resp->header.iid = req->iid;
-	resp->header.cmd_set_type = req->cmd_set_type;
-	resp->header.ext_iid_or_status = SCSI_STATUS_CHECK_COND;
-	resp->header.data_segment_length = htobe16(len);
-	resp->sense_data_len = htobe16(sizeof(resp->sense_data));
-	t->resp_len += len;
-
-	/* LOGICAL UNIT NOT SUPPORTED */
-	sense = (void *)resp->sense_data;
-	sense->error_code = SSD_CURRENT_ERROR;
-	sense->flags = SSD_KEY_ILLEGAL_REQUEST;
-	sense->extra_len = sizeof(resp->sense_data) -
-	    offsetof(struct scsi_sense_data_fixed, cmd_spec_info);
-	sense->add_sense_code = 0x25;
-
-	ufshci_task_done(dev->sc, t);
 }
 
 void

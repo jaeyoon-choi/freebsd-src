@@ -22,6 +22,7 @@
 #include <vmmapi.h>
 
 #include "config.h"
+#include "config_schema.h"
 #include "debug.h"
 #include "mevent.h"
 #include "ufshci_test_env.h"
@@ -41,10 +42,19 @@ SET_DECLARE(pci_devemu_set, struct pci_devemu);
 #define	T_UIC_NO_RESULT	0xff
 
 #define	T_MAX_BLK	256
-#define	T_MAX_TIMERS	4
+#define	T_MAX_DISKS	8
+#define	T_MAX_TIMERS	16
 
 struct blockif_ctxt {
+	const struct t_disk *disk;
 	bool		ro;
+	int		bootindex;
+};
+
+static struct t_disk default_disk = {
+	.size = 64 * 1024 * 1024,
+	.sectsz = 512,
+	.candelete = true,
 };
 
 struct mevent {
@@ -58,9 +68,8 @@ struct mevent {
 /* State shared by all devices of one test. */
 static struct {
 	int		next_slot;
-	off_t		disk_size;
-	int		disk_sectsz;
-	int		disk_candelete;
+	struct t_disk	*disks[T_MAX_DISKS];
+	int		ndisks;
 	struct blockif_req *blk[T_MAX_BLK];
 	int		nblk;
 	struct mevent	timers[T_MAX_TIMERS];
@@ -76,9 +85,6 @@ static struct {
 	void		*map_arg;
 } env = {
 	.next_slot = 4,
-	.disk_size = 64 * 1024 * 1024,
-	.disk_sectsz = 512,
-	.disk_candelete = 1,
 };
 
 int raw_stdio;
@@ -313,6 +319,17 @@ pci_parse_legacy_config(nvlist_t *nvl, const char *opt)
 
 /* block_if.c */
 
+const struct config_option_set blockif_config_option_set;
+
+void
+t_disk(struct t_disk *disk)
+{
+
+	ATF_REQUIRE(env.ndisks < T_MAX_DISKS);
+	disk->bootindex = -1;
+	env.disks[env.ndisks++] = disk;
+}
+
 /* A copy of the function in block_if.c.  Keep the two the same. */
 int
 blockif_legacy_config(nvlist_t *nvl, const char *opts)
@@ -336,37 +353,65 @@ blockif_legacy_config(nvlist_t *nvl, const char *opts)
 }
 
 struct blockif_ctxt *
-blockif_open(nvlist_t *nvl, const char *ident __unused)
+blockif_open(nvlist_t *nvl, const char *ident)
 {
 	struct blockif_ctxt *bc;
+	struct t_disk *disk;
+	const char *path, *value;
+	int i;
 
-	if (get_config_value_node(nvl, "path") == NULL)
+	path = get_config_value_node(nvl, "path");
+	if (path == NULL)
+		return (NULL);
+	disk = &default_disk;
+	for (i = 0; i < env.ndisks; i++) {
+		if (strcmp(path, env.disks[i]->path) == 0)
+			disk = env.disks[i];
+	}
+	if (disk->size == 0)
 		return (NULL);
 	bc = calloc(1, sizeof(*bc));
 	ATF_REQUIRE(bc != NULL);
-	bc->ro = get_config_bool_node_default(nvl, "ro", false);
+	bc->disk = disk;
+	bc->ro = disk->ro || get_config_bool_node_default(nvl, "ro", false);
+	value = get_config_value_node(nvl, "bootindex");
+	bc->bootindex = value != NULL ? atoi(value) : -1;
+	strlcpy(disk->ident, ident, sizeof(disk->ident));
 	return (bc);
 }
 
+int
+blockif_add_boot_device(struct pci_devinst *pi, struct blockif_ctxt *bc)
+{
+	int i;
+
+	ATF_REQUIRE(pi->pi_d != NULL);
+	for (i = 0; i < env.ndisks; i++) {
+		if (env.disks[i] == bc->disk)
+			env.disks[i]->bootindex = bc->bootindex;
+	}
+	return (0);
+}
+
 off_t
-blockif_size(struct blockif_ctxt *bc __unused)
+blockif_size(struct blockif_ctxt *bc)
 {
 
-	return (env.disk_size);
+	return (bc->disk->size);
 }
 
 int
-blockif_sectsz(struct blockif_ctxt *bc __unused)
+blockif_sectsz(struct blockif_ctxt *bc)
 {
 
-	return (env.disk_sectsz);
+	return (bc->disk->sectsz);
 }
 
 void
-blockif_psectsz(struct blockif_ctxt *bc __unused, int *size, int *off)
+blockif_psectsz(struct blockif_ctxt *bc, int *size, int *off)
 {
 
-	*size = env.disk_sectsz;
+	*size = bc->disk->sectsz;
 	*off = 0;
 }
 
@@ -378,10 +423,10 @@ blockif_is_ro(struct blockif_ctxt *bc)
 }
 
 int
-blockif_candelete(struct blockif_ctxt *bc __unused)
+blockif_candelete(struct blockif_ctxt *bc)
 {
 
-	return (env.disk_candelete);
+	return (bc->disk->candelete);
 }
 
 static int
@@ -604,6 +649,17 @@ timer_period(void)
 	evp = timer_find(false);
 	ATF_REQUIRE_MSG(evp != NULL, "there is no timer");
 	return (evp->msecs);
+}
+
+int
+timer_count(void)
+{
+	int i, n;
+
+	n = 0;
+	for (i = 0; i < T_MAX_TIMERS; i++)
+		n += env.timers[i].used;
+	return (n);
 }
 
 int
