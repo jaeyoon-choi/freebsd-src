@@ -214,6 +214,7 @@ pci_lintr_request(struct pci_devinst *pi)
 {
 
 	pi->pi_lintr.pin = 1;
+	pci_set_cfgdata8(pi, PCIR_INTPIN, 1);
 }
 
 void
@@ -870,9 +871,15 @@ t_irqs(struct tctx *t)
 	return (n);
 }
 
+/*
+ * t->lintr is what the model asked for.  As in pci_emul.c, the pin stays low
+ * while MSI or MSI-X is on or INTx is disabled.
+ */
 bool
 t_lintr(struct tctx *t)
 {
+	struct pci_devinst *pi = t->pi;
 
-	return (t->lintr);
+	return (t->lintr && !pi->pi_msi.enabled && !pi->pi_msix.enabled &&
+	    (pci_get_cfgdata16(pi, PCIR_COMMAND) & PCIM_CMD_INTxDIS) == 0);
 }

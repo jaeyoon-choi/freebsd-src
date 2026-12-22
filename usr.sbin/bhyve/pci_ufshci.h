@@ -10,6 +10,8 @@
 #ifndef _PCI_UFSHCI_H_
 #define	_PCI_UFSHCI_H_
 
+#include <dev/ufshci/ufshci.h>
+
 #define	UFSHCI_NUTRS		32
 #define	UFSHCI_NUTMRS		8
 
