@@ -1,0 +1,878 @@
+/*-
+ * Copyright (c) 2026 Samsung Electronics Co., Ltd.
+ * Written by Jaeyoon Choi
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+/*
+ * Test environment for the ufshci device model.  It fakes what pci_emul.c,
+ * block_if.c, mevent.c and libvmmapi provide to the model, and drives the
+ * model the way a guest driver does.
+ */
+
+#include <sys/param.h>
+#include <sys/endian.h>
+#include <sys/linker_set.h>
+
+#include <atf-c.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vmmapi.h>
+
+#include "config.h"
+#include "debug.h"
+#include "mevent.h"
+#include "ufshci_test_env.h"
+
+SET_DECLARE(pci_devemu_set, struct pci_devemu);
+
+#define	T_UTRL		0x1000
+#define	T_UTMRL		0x2000
+#define	T_UCD		0x10000		/* one command descriptor per slot */
+#define	T_UCD_SIZE	0x10000
+#define	T_RESP_OFF	UFSHCI_UTP_XFER_REQ_SIZE
+#define	T_PRDT_OFF	(T_RESP_OFF + UFSHCI_UTP_XFER_RESP_SIZE)
+#define	T_MAX_PRDT	\
+	((T_UCD_SIZE - T_PRDT_OFF) / sizeof(struct ufshci_prdt_entry))
+
+#define	T_TM_SLOTS	8
+#define	T_UIC_NO_RESULT	0xff
+
+#define	T_MAX_BLK	256
+#define	T_MAX_TIMERS	4
+
+struct blockif_ctxt {
+	bool		ro;
+};
+
+struct mevent {
+	void		(*func)(int, enum ev_type, void *);
+	void		*param;
+	int		msecs;
+	bool		used;
+	bool		enabled;
+};
+
+/* State shared by all devices of one test. */
+static struct {
+	int		next_slot;
+	off_t		disk_size;
+	int		disk_sectsz;
+	int		disk_candelete;
+	struct blockif_req *blk[T_MAX_BLK];
+	int		nblk;
+	struct mevent	timers[T_MAX_TIMERS];
+} env = {
+	.next_slot = 4,
+	.disk_size = 64 * 1024 * 1024,
+	.disk_sectsz = 512,
+	.disk_candelete = 1,
+};
+
+int raw_stdio;
+
+/* libvmmapi */
+
+static uint64_t
+t_ucd(int slot)
+{
+
+	return (T_UCD + (uint64_t)slot * T_UCD_SIZE);
+}
+
+void *
+vm_map_gpa(struct vmctx *ctx, vm_paddr_t gaddr, size_t len)
+{
+	struct tctx *t = (struct tctx *)ctx;
+	int i, slot;
+
+	if (gaddr > T_MEM_SIZE || len > T_MEM_SIZE - gaddr)
+		return (NULL);
+
+	for (slot = 0; slot < T_SLOTS; slot++) {
+		if (gaddr != t_ucd(slot))
+			continue;
+		for (i = 0; i < t->norder; i++) {
+			if (t->order[i] == slot)
+				break;
+		}
+		if (i == t->norder)
+			t->order[t->norder++] = slot;
+	}
+
+	return (t->mem + gaddr);
+}
+
+/* pci_emul.c */
+
+void
+pci_emul_alloc_bar(struct pci_devinst *pi, int idx, enum pcibar_type type,
+    uint64_t size)
+{
+
+	pi->pi_bar[idx].type = type;
+	pi->pi_bar[idx].size = size;
+}
+
+int
+pci_emul_add_msicap(struct pci_devinst *pi, int msgnum)
+{
+
+	pi->pi_msi.maxmsgnum = msgnum;
+	return (0);
+}
+
+int
+pci_emul_add_msixcap(struct pci_devinst *pi, int msgnum, int barnum)
+{
+
+	pi->pi_msix.table_bar = barnum;
+	pi->pi_msix.pba_bar = barnum;
+	pi->pi_msix.table_count = msgnum;
+	pi->pi_msix.table = calloc(msgnum, MSIX_TABLE_ENTRY_SIZE);
+	if (pi->pi_msix.table == NULL)
+		return (-1);
+	pci_emul_alloc_bar(pi, barnum, PCIBAR_MEM32, 8192);
+	return (0);
+}
+
+int
+pci_msix_table_bar(struct pci_devinst *pi)
+{
+
+	return (pi->pi_msix.table != NULL ? pi->pi_msix.table_bar : -1);
+}
+
+int
+pci_msix_pba_bar(struct pci_devinst *pi)
+{
+
+	return (pi->pi_msix.table != NULL ? pi->pi_msix.pba_bar : -1);
+}
+
+int
+pci_emul_msix_twrite(struct pci_devinst *pi __unused, uint64_t offset __unused,
+    int size __unused, uint64_t value __unused)
+{
+
+	ATF_REQUIRE_MSG(false, "the MSI-X table is not emulated");
+	return (-1);
+}
+
+uint64_t
+pci_emul_msix_tread(struct pci_devinst *pi __unused, uint64_t offset __unused,
+    int size __unused)
+{
+
+	ATF_REQUIRE_MSG(false, "the MSI-X table is not emulated");
+	return (0);
+}
+
+int
+pci_msi_enabled(struct pci_devinst *pi)
+{
+
+	return (pi->pi_msi.enabled);
+}
+
+int
+pci_msi_maxmsgnum(struct pci_devinst *pi)
+{
+
+	return (pi->pi_msi.enabled ? pi->pi_msi.maxmsgnum : 0);
+}
+
+int
+pci_msix_enabled(struct pci_devinst *pi)
+{
+
+	return (pi->pi_msix.enabled && !pi->pi_msi.enabled);
+}
+
+void
+pci_generate_msi(struct pci_devinst *pi, int index)
+{
+	struct tctx *t = (struct tctx *)pi->pi_vmctx;
+
+	if (pci_msi_enabled(pi) && index < pci_msi_maxmsgnum(pi))
+		t->nirqs++;
+}
+
+void
+pci_generate_msix(struct pci_devinst *pi, int index)
+{
+	struct tctx *t = (struct tctx *)pi->pi_vmctx;
+
+	if (pci_msix_enabled(pi) && index < pi->pi_msix.table_count)
+		t->nirqs++;
+}
+
+void
+pci_lintr_request(struct pci_devinst *pi)
+{
+
+	pi->pi_lintr.pin = 1;
+}
+
+void
+pci_lintr_assert(struct pci_devinst *pi)
+{
+	struct tctx *t = (struct tctx *)pi->pi_vmctx;
+
+	ATF_REQUIRE(pi->pi_lintr.pin > 0);
+	t->lintr = true;
+}
+
+void
+pci_lintr_deassert(struct pci_devinst *pi)
+{
+	struct tctx *t = (struct tctx *)pi->pi_vmctx;
+
+	ATF_REQUIRE(pi->pi_lintr.pin > 0);
+	t->lintr = false;
+}
+
+uint32_t
+pci_config_read_reg(const struct pci_conf *host_conf __unused, nvlist_t *nvl,
+    uint32_t reg, uint8_t size __unused, uint32_t def)
+{
+	const nvlist_t *regs;
+	const char *value;
+
+	ATF_REQUIRE(reg == PCIR_VENDOR || reg == PCIR_DEVICE);
+	regs = find_relative_config_node(nvl, "pcireg");
+	if (regs == NULL)
+		return (def);
+	value = get_config_value_node(regs,
+	    reg == PCIR_VENDOR ? "vendor" : "device");
+	return (value != NULL ? strtol(value, NULL, 16) : def);
+}
+
+/* A copy of the function in pci_emul.c.  Keep the two the same. */
+int
+pci_parse_legacy_config(nvlist_t *nvl, const char *opt)
+{
+	char *config, *name, *tofree, *value;
+
+	if (opt == NULL)
+		return (0);
+
+	config = tofree = strdup(opt);
+	ATF_REQUIRE(tofree != NULL);
+	while ((name = strsep(&config, ",")) != NULL) {
+		value = strchr(name, '=');
+		if (value != NULL) {
+			*value++ = '\0';
+			set_config_value_node(nvl, name, value);
+		} else
+			set_config_bool_node(nvl, name, true);
+	}
+	free(tofree);
+	return (0);
+}
+
+/* block_if.c */
+
+/* A copy of the function in block_if.c.  Keep the two the same. */
+int
+blockif_legacy_config(nvlist_t *nvl, const char *opts)
+{
+	const char *cp;
+	char *path;
+
+	if (opts == NULL)
+		return (0);
+
+	cp = strchr(opts, ',');
+	if (cp == NULL) {
+		set_config_value_node(nvl, "path", opts);
+		return (0);
+	}
+	path = strndup(opts, cp - opts);
+	ATF_REQUIRE(path != NULL);
+	set_config_value_node(nvl, "path", path);
+	free(path);
+	return (pci_parse_legacy_config(nvl, cp + 1));
+}
+
+struct blockif_ctxt *
+blockif_open(nvlist_t *nvl, const char *ident __unused)
+{
+	struct blockif_ctxt *bc;
+
+	if (get_config_value_node(nvl, "path") == NULL)
+		return (NULL);
+	bc = calloc(1, sizeof(*bc));
+	ATF_REQUIRE(bc != NULL);
+	bc->ro = get_config_bool_node_default(nvl, "ro", false);
+	return (bc);
+}
+
+off_t
+blockif_size(struct blockif_ctxt *bc __unused)
+{
+
+	return (env.disk_size);
+}
+
+int
+blockif_sectsz(struct blockif_ctxt *bc __unused)
+{
+
+	return (env.disk_sectsz);
+}
+
+void
+blockif_psectsz(struct blockif_ctxt *bc __unused, int *size, int *off)
+{
+
+	*size = env.disk_sectsz;
+	*off = 0;
+}
+
+int
+blockif_is_ro(struct blockif_ctxt *bc)
+{
+
+	return (bc->ro);
+}
+
+int
+blockif_candelete(struct blockif_ctxt *bc __unused)
+{
+
+	return (env.disk_candelete);
+}
+
+static int
+blk_queue(struct blockif_req *breq)
+{
+
+	ATF_REQUIRE(env.nblk < T_MAX_BLK);
+	env.blk[env.nblk++] = breq;
+	return (0);
+}
+
+int
+blockif_read(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+{
+
+	return (blk_queue(breq));
+}
+
+int
+blockif_write(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+{
+
+	return (blk_queue(breq));
+}
+
+int
+blockif_flush(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+{
+
+	return (blk_queue(breq));
+}
+
+int
+blockif_delete(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+{
+
+	return (blk_queue(breq));
+}
+
+int
+blockif_close(struct blockif_ctxt *bc)
+{
+
+	free(bc);
+	return (0);
+}
+
+int
+blk_npending(void)
+{
+
+	return (env.nblk);
+}
+
+struct blockif_req *
+blk_req(int i)
+{
+
+	ATF_REQUIRE(i >= 0 && i < env.nblk);
+	return (env.blk[i]);
+}
+
+void
+blk_done(int i, int err, ssize_t resid)
+{
+	struct blockif_req *breq;
+
+	breq = blk_req(i);
+	env.nblk--;
+	memmove(&env.blk[i], &env.blk[i + 1],
+	    (env.nblk - i) * sizeof(env.blk[0]));
+	breq->br_resid = resid;
+	breq->br_callback(breq, err);
+}
+
+/* mevent.c, timers only */
+
+struct mevent *
+mevent_add(int msecs, enum ev_type type,
+    void (*func)(int, enum ev_type, void *), void *param)
+{
+	struct mevent *evp;
+	int i;
+
+	ATF_REQUIRE(type == EVF_TIMER);
+	for (i = 0; i < T_MAX_TIMERS; i++) {
+		evp = &env.timers[i];
+		if (evp->used)
+			continue;
+		evp->func = func;
+		evp->param = param;
+		evp->msecs = msecs;
+		evp->used = true;
+		evp->enabled = true;
+		return (evp);
+	}
+	ATF_REQUIRE_MSG(false, "out of fake timers");
+	return (NULL);
+}
+
+int
+mevent_timer_update(struct mevent *evp, int msecs)
+{
+
+	evp->msecs = msecs;
+	return (0);
+}
+
+int
+mevent_enable(struct mevent *evp)
+{
+
+	evp->enabled = true;
+	return (0);
+}
+
+int
+mevent_disable(struct mevent *evp)
+{
+
+	evp->enabled = false;
+	return (0);
+}
+
+int
+mevent_delete(struct mevent *evp)
+{
+
+	evp->used = false;
+	return (0);
+}
+
+static struct mevent *
+timer_armed(void)
+{
+	struct mevent *evp;
+	int i;
+
+	for (i = 0; i < T_MAX_TIMERS; i++) {
+		evp = &env.timers[i];
+		if (evp->used && evp->enabled && evp->msecs > 0)
+			return (evp);
+	}
+	return (NULL);
+}
+
+void
+timer_fire(void)
+{
+	struct mevent *evp;
+
+	evp = timer_armed();
+	ATF_REQUIRE_MSG(evp != NULL, "no timer is armed");
+	evp->func(evp->msecs, EVF_TIMER, evp->param);
+}
+
+int
+timer_msecs(void)
+{
+	struct mevent *evp;
+
+	evp = timer_armed();
+	return (evp != NULL ? evp->msecs : 0);
+}
+
+/* The guest side */
+
+/*
+ * Options with a dot in their name are "bhyve -o" variables of the device,
+ * the rest is the option string of "bhyve -s".
+ */
+static int
+t_config(const struct pci_devemu *pde, nvlist_t *nvl, const char *node,
+    const char *opts)
+{
+	char path[128], *copy, *opt, *rest, *tofree, *value;
+	const char *legacy;
+	int error;
+
+	copy = tofree = strdup(opts);
+	rest = calloc(1, strlen(opts) + 1);
+	ATF_REQUIRE(tofree != NULL && rest != NULL);
+	while ((opt = strsep(&copy, ",")) != NULL) {
+		value = strchr(opt, '=');
+		if (value != NULL &&
+		    memchr(opt, '.', value - opt) != NULL) {
+			*value++ = '\0';
+			snprintf(path, sizeof(path), "%s.%s", node, opt);
+			set_config_value(path, value);
+		} else if (*opt != '\0') {
+			if (*rest != '\0')
+				strcat(rest, ",");
+			strcat(rest, opt);
+		}
+	}
+
+	legacy = *rest != '\0' ? rest : NULL;
+	if (pde->pe_legacy_config != NULL)
+		error = pde->pe_legacy_config(nvl, legacy);
+	else
+		error = pci_parse_legacy_config(nvl, legacy);
+	free(rest);
+	free(tofree);
+	return (error);
+}
+
+struct tctx *
+t_new(const char *opts)
+{
+	struct pci_devemu **pdep, *pde;
+	struct pci_devinst *pi;
+	struct tctx *t;
+	char node[32];
+	nvlist_t *nvl;
+	static bool initialized;
+
+	if (!initialized) {
+		init_config();
+		set_config_value("name", "ufshci_test");
+		initialized = true;
+	}
+
+	pde = NULL;
+	SET_FOREACH(pdep, pci_devemu_set) {
+		if (strcmp((*pdep)->pe_emu, "ufshci") == 0)
+			pde = *pdep;
+	}
+	ATF_REQUIRE_MSG(pde != NULL, "no ufshci device model");
+
+	t = calloc(1, sizeof(*t));
+	pi = calloc(1, sizeof(*pi));
+	ATF_REQUIRE(t != NULL && pi != NULL);
+	t->pi = pi;
+	t->mem = calloc(1, T_MEM_SIZE);
+	ATF_REQUIRE(t->mem != NULL);
+
+	pi->pi_d = pde;
+	pi->pi_vmctx = (struct vmctx *)t;
+	pi->pi_slot = env.next_slot++;
+	pi->pi_msix.enabled = 1;
+
+	snprintf(node, sizeof(node), "pci.0.%d.0", pi->pi_slot);
+	nvl = create_config_node(node);
+	ATF_REQUIRE(nvl != NULL);
+	set_config_value_node(nvl, "device", pde->pe_emu);
+
+	if (t_config(pde, nvl, node, opts) != 0 || pde->pe_init(pi, nvl) != 0) {
+		free(t->mem);
+		free(pi);
+		free(t);
+		return (NULL);
+	}
+	return (t);
+}
+
+uint32_t
+t_rd(struct tctx *t, uint32_t off)
+{
+
+	return (t->pi->pi_d->pe_barread(t->pi, 0, off, 4));
+}
+
+void
+t_wr(struct tctx *t, uint32_t off, uint32_t val)
+{
+
+	t->pi->pi_d->pe_barwrite(t->pi, 0, off, 4, val);
+}
+
+#define	T_REG(reg)	offsetof(struct ufshci_registers, reg)
+
+uint32_t
+t_uic(struct tctx *t, uint8_t op, uint32_t arg1, uint32_t arg3)
+{
+	uint32_t result;
+
+	t_wr(t, T_REG(ucmdarg1), arg1);
+	/*
+	 * IS.UCCS may still be set from an earlier command.  A preset
+	 * reserved result code shows a command that the model ignored.
+	 */
+	t_wr(t, T_REG(ucmdarg2), T_UIC_NO_RESULT);
+	t_wr(t, T_REG(ucmdarg3), arg3);
+	t_wr(t, T_REG(uiccmd), op);
+	/* IS is left alone for the interrupt tests. */
+	ATF_REQUIRE_MSG((t_rd(t, T_REG(is)) &
+	    UFSHCIM(UFSHCI_IS_REG_UCCS)) != 0,
+	    "UIC command %#x did not complete", op);
+	result = UFSHCIV(UFSHCI_UICCMDARG2_REG_ERROR_CODE,
+	    t_rd(t, T_REG(ucmdarg2)));
+	ATF_REQUIRE_MSG(result != T_UIC_NO_RESULT,
+	    "UIC command %#x gave no result", op);
+	return (result);
+}
+
+void
+t_up(struct tctx *t)
+{
+	uint32_t ie;
+
+	t_wr(t, T_REG(hce), 1);
+	ATF_REQUIRE_EQ(1, t_rd(t, T_REG(hce)));
+	ATF_REQUIRE_EQ(0, t_uic(t, UFSHCI_DME_LINK_STARTUP, 0, 0));
+	ATF_REQUIRE((t_rd(t, T_REG(hcs)) & UFSHCIM(UFSHCI_HCS_REG_DP)) != 0);
+	t_wr(t, T_REG(is), UFSHCIM(UFSHCI_IS_REG_UCCS));
+
+	t_wr(t, T_REG(utrlba), T_UTRL);
+	t_wr(t, T_REG(utrlbau), 0);
+	t_wr(t, T_REG(utmrlba), T_UTMRL);
+	t_wr(t, T_REG(utmrlbau), 0);
+	t_wr(t, T_REG(utrlrsr), 1);
+	t_wr(t, T_REG(utmrlrsr), 1);
+
+	/* The bits that ufshci(4) enables. */
+	ie = UFSHCIM(UFSHCI_IE_REG_UTRCE) | UFSHCIM(UFSHCI_IE_REG_UEE) |
+	    UFSHCIM(UFSHCI_IE_REG_UTMRCE) | UFSHCIM(UFSHCI_IE_REG_DFEE) |
+	    UFSHCIM(UFSHCI_IE_REG_UTPEE) | UFSHCIM(UFSHCI_IE_REG_HCFEE) |
+	    UFSHCIM(UFSHCI_IE_REG_SBFEE) | UFSHCIM(UFSHCI_IE_REG_CEFEE);
+	t_wr(t, T_REG(ie), ie);
+}
+
+void *
+t_mem(struct tctx *t, uint64_t gpa)
+{
+
+	ATF_REQUIRE_MSG(gpa < T_MEM_SIZE, "no guest memory at %#jx",
+	    (uintmax_t)gpa);
+	return (t->mem + gpa);
+}
+
+struct ufshci_utp_xfer_req_desc *
+t_utrd(struct tctx *t, int slot)
+{
+
+	ATF_REQUIRE(slot >= 0 && slot < T_SLOTS);
+	return (t_mem(t,
+	    T_UTRL + slot * sizeof(struct ufshci_utp_xfer_req_desc)));
+}
+
+uint8_t *
+t_resp(struct tctx *t, int slot)
+{
+
+	ATF_REQUIRE(slot >= 0 && slot < T_SLOTS);
+	return (t_mem(t, t_ucd(slot) + T_RESP_OFF));
+}
+
+/* Set up the UTRD of a slot and return its cleared request UPIU. */
+static void *
+t_request(struct tctx *t, int slot, int dir, uint8_t trans_type)
+{
+	struct ufshci_utp_xfer_req_desc *utrd;
+	struct ufshci_upiu_header *header;
+
+	utrd = t_utrd(t, slot);
+	memset(utrd, 0, sizeof(*utrd));
+	utrd->command_type = UFSHCI_COMMAND_TYPE_UFS_STORAGE;
+	utrd->data_direction = dir;
+	utrd->interrupt = 1;
+	utrd->overall_command_status = UFSHCI_UTR_OCS_INVALID;
+	utrd->utp_command_descriptor_base_address = t_ucd(slot);
+	utrd->response_upiu_offset = T_RESP_OFF / 4;
+	utrd->response_upiu_length = UFSHCI_UTP_XFER_RESP_SIZE / 4;
+	utrd->prdt_offset = T_PRDT_OFF / 4;
+
+	header = t_mem(t, t_ucd(slot));
+	memset(header, 0, T_PRDT_OFF);
+	header->trans_type = trans_type;
+	header->task_tag = slot;
+	return (header);
+}
+
+void
+t_nop(struct tctx *t, int slot)
+{
+
+	t_request(t, slot, UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER,
+	    UFSHCI_UPIU_TRANSACTION_CODE_NOP_OUT);
+}
+
+void
+t_query(struct tctx *t, int slot, uint8_t func, uint8_t opcode, uint8_t idn,
+    uint8_t index, uint8_t sel, uint64_t value)
+{
+	struct ufshci_query_request_upiu *upiu;
+
+	upiu = t_request(t, slot, UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER,
+	    UFSHCI_UPIU_TRANSACTION_CODE_QUERY_REQUEST);
+	upiu->header.ext_iid_or_function = func;
+	upiu->opcode = opcode;
+	upiu->idn = idn;
+	upiu->index = index;
+	upiu->selector = sel;
+	/* For a descriptor the value is its length. */
+	if (opcode == UFSHCI_QUERY_OPCODE_READ_DESCRIPTOR)
+		upiu->length = htobe16(value);
+	else if (opcode == UFSHCI_QUERY_OPCODE_WRITE_DESCRIPTOR) {
+		upiu->length = htobe16(value);
+		upiu->header.data_segment_length = htobe16(value);
+	} else
+		upiu->value_64 = htobe64(value);
+}
+
+void
+t_cdb(struct tctx *t, int slot, uint8_t lun, const uint8_t cdb[16], int dir,
+    uint64_t buf, uint32_t len)
+{
+	struct ufshci_cmd_command_upiu *upiu;
+
+	upiu = t_request(t, slot, dir, UFSHCI_UPIU_TRANSACTION_CODE_COMMAND);
+	if (dir == UFSHCI_DATA_DIRECTION_FROM_TGT_TO_SYS)
+		upiu->header.operational_flags = UFSHCI_OPERATIONAL_FLAG_R;
+	else if (dir == UFSHCI_DATA_DIRECTION_FROM_SYS_TO_TGT)
+		upiu->header.operational_flags = UFSHCI_OPERATIONAL_FLAG_W;
+	upiu->header.lun = lun;
+	upiu->header.cmd_set_type = UFSHCI_COMMAND_SET_TYPE_SCSI;
+	upiu->expected_data_transfer_length = htobe32(len);
+	memcpy(upiu->cdb, cdb, sizeof(upiu->cdb));
+
+	/* A PRDT entry counts in Dwords. */
+	if (len > 0)
+		t_prdt(t, slot, 1, buf, roundup2(len, 4), 0);
+}
+
+void
+t_prdt(struct tctx *t, int slot, int n, uint64_t addr, uint32_t len,
+    uint64_t stride)
+{
+	struct ufshci_prdt_entry *prdt;
+	int i;
+
+	ATF_REQUIRE(n >= 0 && (size_t)n <= T_MAX_PRDT);
+	prdt = t_mem(t, t_ucd(slot) + T_PRDT_OFF);
+	for (i = 0; i < n; i++, addr += stride) {
+		memset(&prdt[i], 0, sizeof(prdt[i]));
+		prdt[i].data_base_address = addr;
+		prdt[i].data_base_address_upper = addr >> 32;
+		prdt[i].data_byte_count = len - 1;
+	}
+	t_utrd(t, slot)->prdt_length = n;
+}
+
+void
+t_ring(struct tctx *t, uint32_t slots)
+{
+
+	t_wr(t, T_REG(utrldbr), slots);
+}
+
+static struct ufshci_utp_task_mgmt_req_desc *
+t_utmrd(struct tctx *t, int slot)
+{
+
+	ATF_REQUIRE(slot >= 0 && slot < T_TM_SLOTS);
+	return (t_mem(t,
+	    T_UTMRL + slot * sizeof(struct ufshci_utp_task_mgmt_req_desc)));
+}
+
+void
+t_tm(struct tctx *t, int slot, uint8_t func, uint8_t lun, uint8_t tag)
+{
+	struct ufshci_utp_task_mgmt_req_desc *utmrd;
+	struct ufshci_task_mgmt_request_upiu *upiu;
+
+	utmrd = t_utmrd(t, slot);
+	memset(utmrd, 0, sizeof(*utmrd));
+	utmrd->interrupt = 1;
+	utmrd->overall_command_status = UFSHCI_UTMR_OCS_INVALID;
+
+	upiu = (void *)utmrd->request_upiu;
+	upiu->header.trans_type =
+	    UFSHCI_UPIU_TRANSACTION_CODE_TASK_MANAGEMENT_REQUEST;
+	upiu->header.lun = lun;
+	upiu->header.task_tag = slot;
+	upiu->header.ext_iid_or_function = func;
+	upiu->input_param1 = htobe32(lun);
+	upiu->input_param2 = htobe32(tag);
+
+	t_wr(t, T_REG(utmrldbr), 1u << slot);
+}
+
+int
+tm_service(struct tctx *t, int slot)
+{
+	struct ufshci_utp_task_mgmt_req_desc *utmrd;
+	struct ufshci_task_mgmt_response_upiu *upiu;
+
+	utmrd = t_utmrd(t, slot);
+	if (utmrd->overall_command_status == UFSHCI_UTMR_OCS_INVALID)
+		return (-1);
+	ATF_REQUIRE_EQ(UFSHCI_UTMR_OCS_SUCCESS, utmrd->overall_command_status);
+	upiu = (void *)utmrd->response_upiu;
+	ATF_REQUIRE_EQ(UFSHCI_UPIU_TRANSACTION_CODE_TASK_MANAGEMENT_RESPONSE,
+	    upiu->header.trans_type);
+	return (be32toh(upiu->output_param1) & 0xff);
+}
+
+uint64_t
+t_bar_size(struct tctx *t, int bar)
+{
+
+	ATF_REQUIRE(bar >= 0 && bar <= PCI_BARMAX);
+	return (t->pi->pi_bar[bar].size);
+}
+
+int
+t_map_order(struct tctx *t, int slots[], int max)
+{
+	int n;
+
+	n = MIN(max, t->norder);
+	memcpy(slots, t->order, n * sizeof(slots[0]));
+	t->norder = 0;
+	return (n);
+}
+
+int
+t_irqs(struct tctx *t)
+{
+	int n;
+
+	n = t->nirqs;
+	t->nirqs = 0;
+	return (n);
+}
+
+bool
+t_lintr(struct tctx *t)
+{
+
+	return (t->lintr);
+}

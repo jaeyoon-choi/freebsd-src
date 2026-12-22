@@ -31,7 +31,7 @@ check_s_list_body()
 	check_list_sanity devices
 
 	# Check some essential devices available on all arches
-	for device in hostbridge nvme virtio-net; do
+	for device in hostbridge nvme ufshci virtio-net; do
 		atf_check grep -Fxq "${device}" devices
 	done
 }
