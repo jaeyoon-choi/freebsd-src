@@ -18,14 +18,23 @@
 
 #include "block_if.h"
 #include "pci_emul.h"
+#include "pci_ufshci.h"
 
-#define	T_MEM_SIZE	(16 * 1024 * 1024)	/* guest memory at address 0 */
-/* The helpers own guest memory below this address. */
+/* Guest memory has two ranges of this size, at 0 and at T_HIGH. */
+#define	T_MEM_SIZE	(16 * 1024 * 1024)
+#define	T_HIGH		(1ull << 32)
+/* The helpers own guest memory below this address, from tctx.base on. */
 #define	T_DATA		0x400000
 #define	T_SLOTS		32
 
 struct tctx {
 	struct pci_devinst *pi;	/* MSI-X is on, MSI and INTx are off */
+	/*
+	 * Where the helpers put the lists and the command descriptors: 0 or
+	 * T_HIGH.  A test sets this before t_up().
+	 */
+	uint64_t	base;
+	uint8_t		*high;	/* guest memory at T_HIGH */
 	uint8_t		*mem;
 	int		nirqs;
 	bool		lintr;
@@ -56,6 +65,14 @@ uint32_t t_uic(struct tctx *, uint8_t op, uint32_t arg1, uint32_t arg3);
 				/* returns the result code in UCMDARG2 */
 int	t_map_order(struct tctx *, int slots[], int max);
 				/* slots in the order their UPIU was read */
+/*
+ * From now on the device layer gets no task.  The test completes them with
+ * ufshci_task_done().  func, unless it is NULL, runs inside every submission.
+ */
+void	t_hold(void (*func)(void *), void *arg);
+struct ufs_task *t_held(int i);	/* i-th held task, NULL past the last one */
+/* func runs once, when the model next maps guest memory. */
+void	t_on_map(void (*func)(void *), void *arg);
 int	tm_service(struct tctx *, int slot);	/* -1 before the answer */
 int	t_irqs(struct tctx *);		/* interrupts since the last call */
 bool	t_lintr(struct tctx *);	/* INTx level */

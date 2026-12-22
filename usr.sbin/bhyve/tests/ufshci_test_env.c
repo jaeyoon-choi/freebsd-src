@@ -64,6 +64,13 @@ static struct {
 	struct blockif_req *blk[T_MAX_BLK];
 	int		nblk;
 	struct mevent	timers[T_MAX_TIMERS];
+	bool		hold;
+	void		(*hold_func)(void *);
+	void		*hold_arg;
+	struct ufs_task	*held[T_SLOTS];
+	int		nheld;
+	void		(*map_func)(void *);
+	void		*map_arg;
 } env = {
 	.next_slot = 4,
 	.disk_size = 64 * 1024 * 1024,
@@ -82,12 +89,31 @@ t_ucd(int slot)
 	return (T_UCD + (uint64_t)slot * T_UCD_SIZE);
 }
 
+/* Turns *gpa into an offset and returns the range of memory that it is in. */
+static uint8_t *
+t_range(struct tctx *t, uint64_t *gpa)
+{
+
+	if (*gpa < T_HIGH)
+		return (t->mem);
+	*gpa -= T_HIGH;
+	return (t->high);
+}
+
 void *
 vm_map_gpa(struct vmctx *ctx, vm_paddr_t gaddr, size_t len)
 {
+	uint8_t *mem;
 	struct tctx *t = (struct tctx *)ctx;
+	void (*func)(void *);
 	int i, slot;
 
+	func = env.map_func;
+	env.map_func = NULL;
+	if (func != NULL)
+		func(env.map_arg);
+
+	mem = t_range(t, &gaddr);
 	if (gaddr > T_MEM_SIZE || len > T_MEM_SIZE - gaddr)
 		return (NULL);
 
@@ -102,7 +128,15 @@ vm_map_gpa(struct vmctx *ctx, vm_paddr_t gaddr, size_t len)
 			t->order[t->norder++] = slot;
 	}
 
-	return (t->mem + gaddr);
+	return (mem + gaddr);
+}
+
+void
+t_on_map(void (*func)(void *), void *arg)
+{
+
+	env.map_func = func;
+	env.map_arg = arg;
 }
 
 /* pci_emul.c */
@@ -510,6 +544,41 @@ timer_msecs(void)
 	return (evp != NULL ? evp->msecs : 0);
 }
 
+/* pci_ufshci_dev.c, by means of the linker's --wrap */
+
+void	__real_ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
+void	__wrap_ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
+
+void
+__wrap_ufs_dev_submit(struct ufs_dev *dev, struct ufs_task *task)
+{
+
+	if (!env.hold) {
+		__real_ufs_dev_submit(dev, task);
+		return;
+	}
+	ATF_REQUIRE(env.nheld < T_SLOTS);
+	env.held[env.nheld++] = task;
+	if (env.hold_func != NULL)
+		env.hold_func(env.hold_arg);
+}
+
+void
+t_hold(void (*func)(void *), void *arg)
+{
+
+	env.hold = true;
+	env.hold_func = func;
+	env.hold_arg = arg;
+}
+
+struct ufs_task *
+t_held(int i)
+{
+
+	return (i >= 0 && i < env.nheld ? env.held[i] : NULL);
+}
+
 /* The guest side */
 
 /*
@@ -597,6 +666,8 @@ t_new(const char *opts)
 		free(t);
 		return (NULL);
 	}
+	t->high = calloc(1, T_MEM_SIZE);
+	ATF_REQUIRE(t->high != NULL);
 	return (t);
 }
 
@@ -652,9 +723,9 @@ t_up(struct tctx *t)
 	t_wr(t, T_REG(is), UFSHCIM(UFSHCI_IS_REG_UCCS));
 
 	t_wr(t, T_REG(utrlba), T_UTRL);
-	t_wr(t, T_REG(utrlbau), 0);
+	t_wr(t, T_REG(utrlbau), t->base >> 32);
 	t_wr(t, T_REG(utmrlba), T_UTMRL);
-	t_wr(t, T_REG(utmrlbau), 0);
+	t_wr(t, T_REG(utmrlbau), t->base >> 32);
 	t_wr(t, T_REG(utrlrsr), 1);
 	t_wr(t, T_REG(utmrlrsr), 1);
 
@@ -669,10 +740,12 @@ t_up(struct tctx *t)
 void *
 t_mem(struct tctx *t, uint64_t gpa)
 {
+	uint64_t off = gpa;
+	uint8_t *mem = t_range(t, &off);
 
-	ATF_REQUIRE_MSG(gpa < T_MEM_SIZE, "no guest memory at %#jx",
+	ATF_REQUIRE_MSG(off < T_MEM_SIZE, "no guest memory at %#jx",
 	    (uintmax_t)gpa);
-	return (t->mem + gpa);
+	return (mem + off);
 }
 
 struct ufshci_utp_xfer_req_desc *
@@ -680,7 +753,7 @@ t_utrd(struct tctx *t, int slot)
 {
 
 	ATF_REQUIRE(slot >= 0 && slot < T_SLOTS);
-	return (t_mem(t,
+	return (t_mem(t, t->base +
 	    T_UTRL + slot * sizeof(struct ufshci_utp_xfer_req_desc)));
 }
 
@@ -689,7 +762,7 @@ t_resp(struct tctx *t, int slot)
 {
 
 	ATF_REQUIRE(slot >= 0 && slot < T_SLOTS);
-	return (t_mem(t, t_ucd(slot) + T_RESP_OFF));
+	return (t_mem(t, t->base + t_ucd(slot) + T_RESP_OFF));
 }
 
 /* Set up the UTRD of a slot and return its cleared request UPIU. */
@@ -706,11 +779,12 @@ t_request(struct tctx *t, int slot, int dir, uint8_t trans_type)
 	utrd->interrupt = 1;
 	utrd->overall_command_status = UFSHCI_UTR_OCS_INVALID;
 	utrd->utp_command_descriptor_base_address = t_ucd(slot);
+	utrd->utp_command_descriptor_base_address_upper = t->base >> 32;
 	utrd->response_upiu_offset = T_RESP_OFF / 4;
 	utrd->response_upiu_length = UFSHCI_UTP_XFER_RESP_SIZE / 4;
 	utrd->prdt_offset = T_PRDT_OFF / 4;
 
-	header = t_mem(t, t_ucd(slot));
+	header = t_mem(t, t->base + t_ucd(slot));
 	memset(header, 0, T_PRDT_OFF);
 	header->trans_type = trans_type;
 	header->task_tag = slot;
@@ -777,7 +851,7 @@ t_prdt(struct tctx *t, int slot, int n, uint64_t addr, uint32_t len,
 	int i;
 
 	ATF_REQUIRE(n >= 0 && (size_t)n <= T_MAX_PRDT);
-	prdt = t_mem(t, t_ucd(slot) + T_PRDT_OFF);
+	prdt = t_mem(t, t->base + t_ucd(slot) + T_PRDT_OFF);
 	for (i = 0; i < n; i++, addr += stride) {
 		memset(&prdt[i], 0, sizeof(prdt[i]));
 		prdt[i].data_base_address = addr;
@@ -799,7 +873,7 @@ t_utmrd(struct tctx *t, int slot)
 {
 
 	ATF_REQUIRE(slot >= 0 && slot < T_TM_SLOTS);
-	return (t_mem(t,
+	return (t_mem(t, t->base +
 	    T_UTMRL + slot * sizeof(struct ufshci_utp_task_mgmt_req_desc)));
 }
 

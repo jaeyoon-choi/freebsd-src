@@ -7,17 +7,22 @@
 
 /*
  * UFS host controller (UFSHCI 4.1) emulation: PCI interface, registers, UIC
- * commands and interrupts.
+ * commands, interrupts and the transfer request list.
  */
 
 #include <sys/param.h>
+#include <sys/endian.h>
 #include <sys/linker_set.h>
 
 #include <dev/ufshci/ufshci_reg.h>
 
+#include <machine/atomic.h>
+
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <vmmapi.h>
 
 #include "config_schema.h"
 #include "pci_emul.h"
@@ -45,6 +50,16 @@
 
 /* HCS.UPMCRS, section 5.3.4 */
 #define	UFSHCI_UPMCRS_PWR_LOCAL		1
+
+/* The run bit of UTRLRSR and UTMRLRSR, sections 5.4.5 and 5.5.5 */
+#define	UFSHCI_RUN_STOP			1u
+
+/* The address bits of UTRLBA and of a UTRD, sections 5.4.1 and 6.1.1 */
+#define	UFSHCI_LIST_BASE_MASK		0xfffffc00u
+#define	UFSHCI_UCD_BASE_MASK		0xffffff80u
+
+#define	UFSHCI_HCS_LISTS_READY	\
+	(UFSHCIM(UFSHCI_HCS_REG_UTRLRDY) | UFSHCIM(UFSHCI_HCS_REG_UTMRLRDY))
 
 /*
  * UIC attributes with their reset values.  They describe a link with 2 lanes
@@ -89,10 +104,16 @@ static const struct ufshci_uic_attr {
 
 struct pci_ufshci_softc {
 	struct pci_devinst	*pi;
+	struct ufs_dev		*dev;
 	pthread_mutex_t		mtx;	/* controller lock */
 	struct ufshci_registers	regs;
+	bool			bus_error;	/* until an HCE reset */
+	uint32_t		running;	/* slots whose task is in use */
+	uint32_t		stale;		/* running, dropped by reset */
 	/* Attribute values: local and peer */
 	uint32_t		uic_attr[nitems(ufshci_uic_attrs)][2];
+	/* One per slot, owned by the thread or layer that runs the slot */
+	struct ufs_task		tasks[UFSHCI_NUTRS];
 };
 
 static const struct config_option pci_ufshci_config_options[] = {
@@ -181,6 +202,8 @@ pci_ufshci_reset(struct pci_ufshci_softc *sc)
 
 	memset(&sc->regs, 0, sizeof(sc->regs));
 	pci_ufshci_init_regs(sc);
+	sc->bus_error = false;
+	sc->stale = sc->running;
 	for (i = 0; i < nitems(ufshci_uic_attrs); i++) {
 		sc->uic_attr[i][0] = ufshci_uic_attrs[i].reset;
 		sc->uic_attr[i][1] = ufshci_uic_attrs[i].reset;
@@ -271,9 +294,9 @@ pci_ufshci_uic_cmd(struct pci_ufshci_softc *sc, uint32_t value)
 		result = pci_ufshci_uic_config(sc, opcode, &is);
 		break;
 	case UFSHCI_DME_LINK_STARTUP:
-		sc->regs.hcs |= UFSHCIM(UFSHCI_HCS_REG_DP) |
-		    UFSHCIM(UFSHCI_HCS_REG_UTRLRDY) |
-		    UFSHCIM(UFSHCI_HCS_REG_UTMRLRDY);
+		sc->regs.hcs |= UFSHCIM(UFSHCI_HCS_REG_DP);
+		if (!sc->bus_error)
+			sc->regs.hcs |= UFSHCI_HCS_LISTS_READY;
 		break;
 	case UFSHCI_DME_HIBERNATE_ENTER:
 	case UFSHCI_DME_HIBERNATE_EXIT:
@@ -301,6 +324,211 @@ pci_ufshci_uic_cmd(struct pci_ufshci_softc *sc, uint32_t value)
 	ufshci_raise(sc, is);
 }
 
+/*
+ * Reports a guest address that cannot be used, section 8.2.1.  The lists stay
+ * stopped until an HCE reset.  slots is the bit of the slot whose request has
+ * the address, or 0 for none.  A request that a reset dropped reports nothing.
+ */
+static void
+ufshci_bus_error(struct pci_ufshci_softc *sc, uint32_t slots)
+{
+
+	pthread_mutex_lock(&sc->mtx);
+	if ((sc->stale & slots) != 0) {
+		pthread_mutex_unlock(&sc->mtx);
+		return;
+	}
+	sc->bus_error = true;
+	sc->regs.utrlrsr = 0;
+	sc->regs.utmrlrsr = 0;
+	sc->regs.hcs &= ~UFSHCI_HCS_LISTS_READY;
+	ufshci_raise(sc, UFSHCIM(UFSHCI_IS_REG_SBFES));
+	pthread_mutex_unlock(&sc->mtx);
+}
+
+static uint32_t
+ufshci_task_bit(const struct pci_ufshci_softc *sc, const struct ufs_task *t)
+{
+
+	return (1u << (t - sc->tasks));
+}
+
+static uint64_t
+ufshci_task_ucd(const struct ufs_task *t)
+{
+
+	return ((uint64_t)t->utrd.utp_command_descriptor_base_address_upper <<
+	    32 | (t->utrd.utp_command_descriptor_base_address &
+	    UFSHCI_UCD_BASE_MASK));
+}
+
+/*
+ * The only way a running task ends.  Without an answer (UFS_OUT_ABORTED, a
+ * bus error) the UTRLDBR bit stays set, so the guest cannot reuse the slot.
+ */
+void
+ufshci_task_done(struct pci_ufshci_softc *sc, struct ufs_task *t)
+{
+	enum ufs_outcome outcome;
+	uint32_t bit;
+	void *resp;
+	uint8_t ocs;
+
+	outcome = t->outcome;
+	ocs = UFSHCI_UTR_OCS_SUCCESS;
+	bit = ufshci_task_bit(sc, t);
+
+	/* After a reset the guest may use this memory for something else. */
+	pthread_mutex_lock(&sc->mtx);
+	if ((sc->stale & bit) != 0)
+		outcome = UFS_OUT_ABORTED;
+	pthread_mutex_unlock(&sc->mtx);
+
+	if (outcome == UFS_OUT_OCS)
+		ocs = t->ocs;
+	else if (outcome == UFS_OUT_RESPONSE &&
+	    t->resp_len > t->utrd.response_upiu_length * 4)
+		ocs = UFSHCI_UTR_OCS_MISMATCH_RESPONSE_UPIU_SIZE;
+	else if (outcome == UFS_OUT_RESPONSE) {
+		/* The request UPIU was mapped, so the sum cannot wrap. */
+		resp = vm_map_gpa(sc->pi->pi_vmctx, ufshci_task_ucd(t) +
+		    t->utrd.response_upiu_offset * 4, t->resp_len);
+		if (resp != NULL)
+			memcpy(resp, t->resp, t->resp_len);
+		else {
+			ufshci_bus_error(sc, bit);
+			outcome = UFS_OUT_ABORTED;
+		}
+	}
+
+	if (outcome != UFS_OUT_ABORTED) {
+		t->guest_utrd->overall_command_status = ocs;
+		/* The guest reads both after it sees the registers change. */
+		atomic_thread_fence_rel();
+	}
+
+	pthread_mutex_lock(&sc->mtx);
+	sc->running &= ~bit;
+	if ((sc->stale & bit) != 0)
+		sc->stale &= ~bit;
+	else if (outcome != UFS_OUT_ABORTED) {
+		sc->regs.utrldbr &= ~bit;
+		sc->regs.utrlcnr |= bit;
+		/* Sections 5.3.1 and 7.2.3 */
+		if (t->utrd.interrupt != 0 || ocs != UFSHCI_UTR_OCS_SUCCESS)
+			ufshci_raise(sc, UFSHCIM(UFSHCI_IS_REG_UTRCS));
+	}
+	pthread_mutex_unlock(&sc->mtx);
+}
+
+/*
+ * Copies the request UPIU with its data segment, as far as req[] can hold it,
+ * and clears the rest of req[].  Returns false when it is not in guest memory.
+ */
+static bool
+pci_ufshci_fetch_upiu(struct pci_ufshci_softc *sc, struct ufs_task *t)
+{
+	const struct ufshci_upiu_header *header = (const void *)t->req;
+	const uint8_t *upiu;
+	size_t len;
+
+	memset(t->req, 0, sizeof(t->req));
+	upiu = vm_map_gpa(sc->pi->pi_vmctx, ufshci_task_ucd(t), UFS_UPIU_SIZE);
+	if (upiu == NULL)
+		return (false);
+	memcpy(t->req, upiu, UFS_UPIU_SIZE);
+
+	len = MIN(UFS_UPIU_SIZE + be16toh(header->data_segment_length),
+	    sizeof(t->req));
+	upiu = vm_map_gpa(sc->pi->pi_vmctx, ufshci_task_ucd(t), len);
+	if (upiu == NULL)
+		return (false);
+	memcpy(t->req + UFS_UPIU_SIZE, upiu + UFS_UPIU_SIZE,
+	    len - UFS_UPIU_SIZE);
+	return (true);
+}
+
+/* Fetches the request of a slot that was accepted and runs it. */
+static void
+pci_ufshci_start_slot(struct pci_ufshci_softc *sc, int slot)
+{
+	struct ufs_task *t = &sc->tasks[slot];
+	uint64_t utrl;
+	uint32_t bit;
+	bool stale;
+
+	bit = ufshci_task_bit(sc, t);
+	pthread_mutex_lock(&sc->mtx);
+	utrl = (uint64_t)sc->regs.utrlbau << 32 | sc->regs.utrlba;
+	stale = (sc->stale & bit) != 0;
+	pthread_mutex_unlock(&sc->mtx);
+
+	/* What the task ends with when it is not handed to the device. */
+	t->outcome = UFS_OUT_ABORTED;
+	if (stale) {
+		ufshci_task_done(sc, t);
+		return;
+	}
+
+	t->guest_utrd = vm_map_gpa(sc->pi->pi_vmctx,
+	    utrl + slot * sizeof(t->utrd), sizeof(t->utrd));
+	if (t->guest_utrd == NULL) {
+		ufshci_bus_error(sc, bit);
+		ufshci_task_done(sc, t);
+		return;
+	}
+	memcpy(&t->utrd, t->guest_utrd, sizeof(t->utrd));
+
+	if (t->utrd.command_type != UFSHCI_COMMAND_TYPE_UFS_STORAGE) {
+		t->outcome = UFS_OUT_OCS;
+		t->ocs = UFSHCI_UTR_OCS_INVALID_COMMAND_TABLE_ATTRIBUTES;
+		ufshci_task_done(sc, t);
+		return;
+	}
+	if (!pci_ufshci_fetch_upiu(sc, t)) {
+		ufshci_bus_error(sc, bit);
+		ufshci_task_done(sc, t);
+		return;
+	}
+	ufs_dev_submit(sc->dev, t);
+}
+
+/* Returns the slots that a write of UTRLDBR hands to the controller. */
+static uint32_t
+pci_ufshci_accept_slots(struct pci_ufshci_softc *sc, uint32_t value)
+{
+	uint32_t slots;
+
+	if (sc->regs.utrlrsr == 0)
+		return (0);
+	slots = value & ~(sc->regs.utrldbr | sc->running);
+	sc->regs.utrldbr |= slots;
+	sc->running |= slots;
+	return (slots);
+}
+
+static void
+pci_ufshci_write_utrlrsr(struct pci_ufshci_softc *sc, uint32_t value)
+{
+
+	value &= UFSHCI_RUN_STOP;
+	if (value != 0 && UFSHCIV(UFSHCI_HCS_REG_UTRLRDY, sc->regs.hcs) == 0)
+		return;
+	if (value != 0 && sc->regs.utrlrsr == 0)
+		sc->regs.utrlcnr = 0;
+	sc->regs.utrlrsr = value;
+}
+
+static void
+pci_ufshci_write_utmrlrsr(struct pci_ufshci_softc *sc, uint32_t value)
+{
+
+	value &= UFSHCI_RUN_STOP;
+	if (value != 0 && UFSHCIV(UFSHCI_HCS_REG_UTMRLRDY, sc->regs.hcs) == 0)
+		return;
+	sc->regs.utmrlrsr = value;
+}
+
 /* 8 bytes come as two accesses of 4.  Shorter ones are not supported. */
 static bool
 pci_ufshci_reg_valid(uint64_t offset, int size)
@@ -314,7 +542,10 @@ static void
 pci_ufshci_reg_write(struct pci_ufshci_softc *sc, uint64_t offset,
     uint32_t value)
 {
+	uint32_t slots;
+	int slot;
 
+	slots = 0;
 	pthread_mutex_lock(&sc->mtx);
 	switch (offset) {
 	case offsetof(struct ufshci_registers, is):
@@ -327,6 +558,25 @@ pci_ufshci_reg_write(struct pci_ufshci_softc *sc, uint64_t offset,
 		break;
 	case offsetof(struct ufshci_registers, hce):
 		pci_ufshci_write_hce(sc, value);
+		break;
+	case offsetof(struct ufshci_registers, utrlba):
+		sc->regs.utrlba = value & UFSHCI_LIST_BASE_MASK;
+		break;
+	case offsetof(struct ufshci_registers, utrlbau):
+		sc->regs.utrlbau = value;
+		break;
+	case offsetof(struct ufshci_registers, utrldbr):
+		slots = pci_ufshci_accept_slots(sc, value);
+		break;
+	case offsetof(struct ufshci_registers, utrlrsr):
+		pci_ufshci_write_utrlrsr(sc, value);
+		break;
+	case offsetof(struct ufshci_registers, utrlcnr):
+		/* Write 1 to clear */
+		sc->regs.utrlcnr &= ~value;
+		break;
+	case offsetof(struct ufshci_registers, utmrlrsr):
+		pci_ufshci_write_utmrlrsr(sc, value);
 		break;
 	case offsetof(struct ufshci_registers, uiccmd):
 		pci_ufshci_uic_cmd(sc, value);
@@ -351,6 +601,13 @@ pci_ufshci_reg_write(struct pci_ufshci_softc *sc, uint64_t offset,
 		break;
 	}
 	pthread_mutex_unlock(&sc->mtx);
+
+	/* The lowest slot goes first, section 7.5.1. */
+	while (slots != 0) {
+		slot = ffs(slots) - 1;
+		slots &= slots - 1;
+		pci_ufshci_start_slot(sc, slot);
+	}
 }
 
 static uint32_t
@@ -421,13 +678,18 @@ pci_ufshci_init(struct pci_devinst *pi, nvlist_t *nvl)
 	pci_emul_alloc_bar(pi, UFSHCI_REG_BAR, PCIBAR_MEM64,
 	    UFSHCI_REG_BAR_SIZE);
 	if (pci_emul_add_msixcap(pi, 1, UFSHCI_MSIX_BAR) != 0 ||
-	    pci_emul_add_msicap(pi, 1) != 0) {
-		pthread_mutex_destroy(&sc->mtx);
-		free(sc);
-		return (-1);
-	}
+	    pci_emul_add_msicap(pi, 1) != 0)
+		goto fail;
 
+	sc->dev = ufs_dev_create(sc, nvl);
+	if (sc->dev == NULL)
+		goto fail;
 	return (0);
+
+fail:
+	pthread_mutex_destroy(&sc->mtx);
+	free(sc);
+	return (-1);
 }
 
 static const struct pci_devemu pci_de_ufshci = {
