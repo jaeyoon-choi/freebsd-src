@@ -60,6 +60,10 @@ void	t_disk(struct t_disk *);
 struct tctx *t_new(const char *opts);	/* pe_init only; NULL when it fails */
 /* Sets HCE, starts the link, and sets up the lists, the run bits, and IE. */
 void	t_up(struct tctx *);
+/*
+ * When HCE reads 0, this checks that no request is left in the device layer or
+ * block_if.
+ */
 uint32_t t_rd(struct tctx *, uint32_t off);
 void	t_wr(struct tctx *, uint32_t off, uint32_t val);
 void	*t_mem(struct tctx *, uint64_t gpa);
@@ -97,6 +101,13 @@ void	t_on_map(void (*func)(void *), void *arg);
  * layer has not returned from ufshci_task_done().
  */
 void	t_on_done(void (*func)(void *), void *arg);
+/*
+ * func runs once, when the controller next tells the device layer to cancel
+ * tasks, or to reset itself.
+ */
+void	t_on_cancel(void (*func)(void *), void *arg);
+void	t_on_reset(void (*func)(void *), void *arg);
+int	t_resets(void);			/* of the device, since the last call */
 int	tm_service(struct tctx *, int slot);	/* -1 before the answer */
 int	t_irqs(struct tctx *);		/* interrupts since the last call */
 bool	t_lintr(struct tctx *);	/* INTx level */

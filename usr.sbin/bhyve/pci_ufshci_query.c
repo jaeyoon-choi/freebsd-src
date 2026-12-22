@@ -27,6 +27,7 @@
 /* Their other access properties, UFS 2.2 tables 14-24 and 14-26 */
 #define	UFS_ONCE		0x20	/* write once and power on reset */
 #define	UFS_RESET		0x40	/* set to the default by any reset */
+#define	UFS_RESET_EP		0x80	/* only by an EndPointReset */
 
 #define	UFS_WRITE_FLAG		(UFS_SET | UFS_CLEAR | UFS_TOGGLE)
 
@@ -96,9 +97,9 @@ static const struct ufs_flag {
 	[UFSHCI_FLAG_F_PURGE_ENABLE] = {
 		.access = UFS_WRITE_FLAG | UFS_RESET,
 	},
-	/* There are no resources to remove, so any reset ends the removal. */
+	/* An EndPointReset starts the removal, which ends at once. */
 	[UFSHCI_FLAG_F_PHY_RESOURCE_REMOVAL] = {
-		.access = UFS_READ | UFS_SET | UFS_RESET,
+		.access = UFS_READ | UFS_SET | UFS_RESET_EP,
 	},
 	[UFSHCI_FLAG_F_BUSY_RTC] = {
 		.access = UFS_READ,
@@ -708,12 +709,13 @@ ufs_query_init(struct ufs_dev *dev)
 	}
 }
 
-/* Host UniPro Warm Reset, UFS 2.2 table 7-3 */
+/* UFS 2.2 table 7-3 */
 void
-ufs_query_reset(struct ufs_dev *dev)
+ufs_query_reset(struct ufs_dev *dev, enum ufs_reset kind)
 {
 
 	pthread_mutex_lock(&dev->mtx);
-	ufs_query_defaults(dev, UFS_RESET);
+	ufs_query_defaults(dev, kind == UFS_RESET_ENDPOINT ?
+	    UFS_RESET | UFS_RESET_EP : UFS_RESET);
 	pthread_mutex_unlock(&dev->mtx);
 }

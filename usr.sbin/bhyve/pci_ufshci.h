@@ -84,8 +84,9 @@ struct ufs_lu {
 
 	/*
 	 * Protects the rest.  Taken after the device lock, never held while
-	 * the controller or block_if is called.  Several of them are taken in
-	 * the order of the LU numbers.
+	 * block_if or a function of the controller is called, except for
+	 * ufshci_task_dropped().  Several of them are taken in the order of
+	 * the LU numbers.
 	 */
 	pthread_mutex_t		mtx;
 	bool			ua;	/* power on or reset not reported */
@@ -131,6 +132,12 @@ struct ufs_dev {
 	/* The running commands that only the Active mode allows */
 	int			nactive;
 	struct ufs_task		*mode_change;	/* waits until nactive is 0 */
+};
+
+/* The kinds of reset, UFS 2.2 tables 7-2 and 7-3 */
+enum ufs_reset {
+	UFS_RESET_WARM,		/* Host UniPro Warm Reset */
+	UFS_RESET_ENDPOINT,	/* EndPointReset, which resets more */
 };
 
 enum ufs_outcome {
@@ -230,6 +237,13 @@ struct ufs_tm {
 struct ufs_dev *ufs_dev_create(struct pci_ufshci_softc *, nvlist_t *);
 void	ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
 void	ufs_dev_task_mgmt(struct ufs_dev *, struct ufs_tm *);
+/*
+ * Ends the waiting tasks that ufshci_task_dropped() is true for.  A running one
+ * ends after its block_if request.
+ */
+void	ufs_dev_cancel(struct ufs_dev *);
+/* Resets the state of the device.  No request may be left in it. */
+void	ufs_dev_reset(struct ufs_dev *, enum ufs_reset);
 
 /*
  * Controller, called by the device layer with no locks held.  The controller
@@ -237,6 +251,17 @@ void	ufs_dev_task_mgmt(struct ufs_dev *, struct ufs_tm *);
  */
 void	ufshci_task_done(struct pci_ufshci_softc *, struct ufs_task *);
 void	ufshci_tm_done(struct pci_ufshci_softc *, struct ufs_tm *);
+/*
+ * A block_if callback enters before it uses its task and leaves as the last
+ * thing it does.  No reset is complete while a thread is in between.
+ */
+void	ufshci_dev_enter(struct pci_ufshci_softc *);
+void	ufshci_dev_leave(struct pci_ufshci_softc *);
+/*
+ * Whether the guest gave up the task with a reset or UTRLCLR.  This stays so
+ * until the task ends.  May be called with an LU lock held.
+ */
+bool	ufshci_task_dropped(struct pci_ufshci_softc *, const struct ufs_task *);
 struct pci_devinst *ufshci_devinst(struct pci_ufshci_softc *);
 /*
  * These two walk the data buffer of the task from its start and share the
@@ -267,11 +292,13 @@ enum ufs_xfer ufshci_task_copy(struct pci_ufshci_softc *, struct ufs_task *,
  */
 void	ufs_query_init(struct ufs_dev *);
 void	ufs_query_exec(struct ufs_dev *, struct ufs_task *);
-void	ufs_query_reset(struct ufs_dev *);
+void	ufs_query_reset(struct ufs_dev *, enum ufs_reset);
 void	ufs_scsi_init(struct ufs_dev *);
 int	ufs_scsi_add_lu(struct ufs_dev *, int lun, nvlist_t *);
 void	ufs_scsi_submit(struct ufs_dev *, struct ufs_task *);
 void	ufs_scsi_task_mgmt(struct ufs_dev *, struct ufs_tm *);
+void	ufs_scsi_cancel_dropped(struct ufs_dev *);
+void	ufs_scsi_reset(struct ufs_dev *);
 /* Whether an LU has a command that is not answered.  Takes the LU locks. */
 bool	ufs_scsi_busy(struct ufs_dev *);
 

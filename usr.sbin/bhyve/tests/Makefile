@@ -17,6 +17,8 @@ LIBADD.ufshci_test=	md nv pthread
 # must stay in another file than the callers to check, or the check is lost.
 LDFLAGS.ufshci_test=	-Wl,--wrap=ufs_dev_submit \
 			-Wl,--wrap=ufs_dev_task_mgmt \
+			-Wl,--wrap=ufs_dev_cancel \
+			-Wl,--wrap=ufs_dev_reset \
 			-Wl,--wrap=ufshci_task_done \
 			-Wl,--wrap=ufshci_tm_done
 CFLAGS.ufshci_test=	-I${BHYVE} -I${SRCTOP}/sys

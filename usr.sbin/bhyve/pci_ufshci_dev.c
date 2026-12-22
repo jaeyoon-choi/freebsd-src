@@ -190,6 +190,21 @@ ufs_dev_submit(struct ufs_dev *dev, struct ufs_task *t)
 	}
 }
 
+void
+ufs_dev_cancel(struct ufs_dev *dev)
+{
+
+	ufs_scsi_cancel_dropped(dev);
+}
+
+void
+ufs_dev_reset(struct ufs_dev *dev, enum ufs_reset kind)
+{
+
+	ufs_scsi_reset(dev);
+	ufs_query_reset(dev, kind);
+}
+
 static void *
 ufs_dev_tm_response(struct ufs_tm *tm, uint8_t type)
 {

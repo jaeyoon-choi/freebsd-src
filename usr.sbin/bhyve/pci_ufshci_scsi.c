@@ -1444,6 +1444,12 @@ ufs_scsi_io(struct ufs_dev *dev, struct ufs_task *t)
 	uint64_t lba;
 	int error;
 
+	if (ufshci_task_dropped(dev->sc, t)) {
+		/* Without its flushes a change of the power mode is undone. */
+		t->new_mode = t->old_mode;
+		t->outcome = UFS_OUT_ABORTED;
+		return (true);
+	}
 	br->br_callback = ufs_scsi_io_done;
 	br->br_param = t;
 	if (t->new_mode != 0 && ufs_scsi_suspend(dev, t))
@@ -1729,9 +1735,11 @@ ufs_scsi_run(struct ufs_dev *dev, struct ufs_lu *lu)
 		}
 		pthread_mutex_unlock(&lu->mtx);
 
-		if (t != NULL)
-			ufs_scsi_exec(dev, lu, t);
-		else if ((t = ufs_scsi_resume(dev)) != NULL)
+		if (t != NULL) {
+			/* Maybe too late for ufs_scsi_cancel_dropped() */
+			if (!ufshci_task_dropped(dev->sc, t))
+				ufs_scsi_exec(dev, lu, t);
+		} else if ((t = ufs_scsi_resume(dev)) != NULL)
 			lu = t->lu;
 		else
 			return;
@@ -1766,6 +1774,7 @@ ufs_scsi_io_done(struct blockif_req *br, int err)
 	uint64_t len;
 	bool ended;
 
+	ufshci_dev_enter(dev->sc);
 	pthread_mutex_lock(&lu->mtx);
 	TAILQ_FOREACH(w, &lu->waiting, link)
 		if (w->lba == t->end_lba)
@@ -1792,6 +1801,7 @@ ufs_scsi_io_done(struct blockif_req *br, int err)
 	if (ended)
 		ufs_scsi_end(dev, t);
 	ufs_scsi_run(dev, lu);
+	ufshci_dev_leave(dev->sc);
 }
 
 /* Gets the range of blocks that a CDB has.  Other commands have none. */
@@ -1986,6 +1996,61 @@ ufs_scsi_task_mgmt(struct ufs_dev *dev, struct ufs_tm *tm)
 		    UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_NOT_SUPPORTED);
 		break;
 	}
+}
+
+static void
+ufs_scsi_cancel_dropped_lu(struct ufs_dev *dev, struct ufs_lu *lu)
+{
+	struct ufs_task *next, *t;
+
+	pthread_mutex_lock(&lu->mtx);
+	TAILQ_FOREACH_SAFE(t, &lu->waiting, link, next) {
+		/* A task that got a new request in the meantime stays. */
+		if (!ufshci_task_dropped(dev->sc, t))
+			continue;
+		TAILQ_REMOVE(&lu->waiting, t, link);
+		TAILQ_INSERT_TAIL(&lu->aborted, t, link);
+	}
+	pthread_mutex_unlock(&lu->mtx);
+
+	ufs_scsi_end_aborted(dev, lu);
+	ufs_scsi_answer_tms(dev, lu);
+	/* Others may have waited for a removed command. */
+	ufs_scsi_run(dev, lu);
+}
+
+void
+ufs_scsi_cancel_dropped(struct ufs_dev *dev)
+{
+	int i;
+
+	for (i = 0; i < UFS_MAX_LU; i++)
+		if (dev->lus[i].present)
+			ufs_scsi_cancel_dropped_lu(dev, &dev->units[i]);
+	for (i = 0; i < UFS_NUM_WLU; i++)
+		ufs_scsi_cancel_dropped_lu(dev, &dev->wlus[i]);
+}
+
+static void
+ufs_scsi_reset_lu(struct ufs_lu *lu)
+{
+
+	pthread_mutex_lock(&lu->mtx);
+	ufs_scsi_reset_lu_locked(lu);
+	pthread_mutex_unlock(&lu->mtx);
+}
+
+/* The queues are empty already, because their commands have ended. */
+void
+ufs_scsi_reset(struct ufs_dev *dev)
+{
+	int i;
+
+	for (i = 0; i < UFS_MAX_LU; i++)
+		if (dev->lus[i].present)
+			ufs_scsi_reset_lu(&dev->units[i]);
+	for (i = 0; i < UFS_NUM_WLU; i++)
+		ufs_scsi_reset_lu(&dev->wlus[i]);
 }
 
 static bool

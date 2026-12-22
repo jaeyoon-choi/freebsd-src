@@ -1702,7 +1702,7 @@ ATF_TC_BODY(desc_write, tc)
 		    "descriptor %02xh", idn);
 }
 
-/* UFS 2.2 table 7-3, Host UniPro Warm Reset */
+/* UFS 2.2 table 7-3, Host UniPro Warm Reset and EndPointReset */
 ATF_TC_WITHOUT_HEAD(query_reset);
 ATF_TC_BODY(query_reset, tc)
 {
@@ -1723,8 +1723,8 @@ ATF_TC_BODY(query_reset, tc)
 	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x04));
 	ATF_CHECK_EQ(0, write_attr(t, 0x03, 5));	/* bActiveICCLevel */
 	ATF_CHECK_EQ(0, write_attr(t, 0x0d, 4));
-	/* Cleared by the device */
 	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x06));
+	/* Persistent, but cleared by the device */
 	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x08));
 
 	dev = t_dev();
@@ -1734,7 +1734,7 @@ ATF_TC_BODY(query_reset, tc)
 	ATF_CHECK_EQ(0x22, ufs_dev_power_mode(dev));
 	ATF_CHECK_EQ(0x22, read_attr(t, 0x02));
 
-	ufs_query_reset(dev);
+	ufs_query_reset(dev, UFS_RESET_WARM);
 
 	ATF_CHECK_EQ(0, read_attr(t, 0x0a));
 	ATF_CHECK_EQ(1, read_attr(t, 0x00));
@@ -1750,8 +1750,15 @@ ATF_TC_BODY(query_reset, tc)
 	ATF_CHECK_EQ(0, read_attr(t, 0x03));
 	ATF_CHECK_EQ(0, read_attr(t, 0x0d));
 	ATF_CHECK_EQ(0, read_attr(t, 0x06));
-	ATF_CHECK_EQ(0, read_flag(t, 0x08));
 	ATF_CHECK_EQ(0x11, read_attr(t, 0x02));
+
+	/* 13.4.6.1.2: the removal starts and ends with an EndPointReset. */
+	ATF_CHECK_EQ(1, read_flag(t, 0x08));
+	ATF_CHECK_EQ(0, write_attr(t, 0x03, 5));
+	ufs_query_reset(dev, UFS_RESET_ENDPOINT);
+	ATF_CHECK_EQ(0, read_flag(t, 0x08));
+	ATF_CHECK_EQ(0, read_attr(t, 0x03));
+	ATF_CHECK_EQ(8, read_attr(t, 0x07));
 }
 
 /* UFS 2.2 10.7.10 */
@@ -1801,7 +1808,9 @@ finish(struct tctx *t, struct ufs_task *task, enum ufs_outcome outcome,
 		memset(task->resp, 0x77, UFS_UPIU_SIZE);
 		task->resp_len = UFS_UPIU_SIZE;
 	}
+	ufshci_dev_enter(t->pi->pi_arg);
 	ufshci_task_done(t->pi->pi_arg, task);
+	ufshci_dev_leave(t->pi->pi_arg);
 }
 
 /* A slot belongs to the controller until its UTRLDBR bit is cleared. */
@@ -1973,13 +1982,19 @@ ATF_TC_BODY(bus_error_late, tc)
 	check_completed(t, 1, 0);
 }
 
+/*
+ * Starts a reset while a request runs.  It is not complete before that request
+ * has ended, and the guest cannot enable the controller before.
+ */
 static void *
-reset_and_enable(void *arg)
+start_reset(void *arg)
 {
 	struct tctx *t = arg;
 
 	t_wr(t, 0x34, 0);
-	t_up(t);
+	ATF_CHECK_EQ(1, t_rd(t, 0x34));
+	t_wr(t, 0x34, 1);
+	ATF_CHECK_EQ(1, t_rd(t, 0x34));
 	return (NULL);
 }
 
@@ -2029,7 +2044,27 @@ static void
 reset_on_other_vcpu(void *arg)
 {
 
-	run_on_other_vcpu(reset_and_enable, arg);
+	run_on_other_vcpu(start_reset, arg);
+}
+
+/*
+ * Checks that a reset is complete, and that the lists run after it and show
+ * nothing of a request from before.
+ */
+static void
+check_after_reset(struct tctx *t)
+{
+
+	ATF_CHECK_EQ(0, t_rd(t, 0x34));
+	t_up(t);
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	ATF_CHECK_EQ(1, t_rd(t, 0x60));
+	ATF_CHECK_EQ(0, t_rd(t, 0x64));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	ATF_CHECK_EQ(1, t_rd(t, 0x80));
+	ATF_CHECK_EQ(0, t_irqs(t));
 }
 
 /* A reset while slot 1 is given to the device layer */
@@ -2052,6 +2087,7 @@ ATF_TC_BODY(reset_outstanding, tc)
 
 	/* The reset dropped slot 5, which was accepted but not started. */
 	ATF_CHECK_EQ(NULL, t_held(1));
+	ATF_CHECK_EQ(1, t_rd(t, 0x34));
 	ATF_CHECK_EQ(0, t_rd(t, 0x58));
 	ATF_CHECK_EQ(0x0f, t_utrd(t, 5)->overall_command_status);
 
@@ -2065,10 +2101,7 @@ ATF_TC_BODY(reset_outstanding, tc)
 	finish(t, task, UFS_OUT_RESPONSE, 0);
 	ATF_CHECK_EQ(0x0f, t_utrd(t, 1)->overall_command_status);
 	ATF_CHECK_EQ(0, t_resp(t, 1)[0]);
-	ATF_CHECK_EQ(0, t_rd(t, 0x20));
-	ATF_CHECK_EQ(0, t_rd(t, 0x58));
-	ATF_CHECK_EQ(0, t_rd(t, 0x64));
-	ATF_CHECK_EQ(0, t_irqs(t));
+	check_after_reset(t);
 
 	/* Both slots work again. */
 	t_ring(t, 0x22);
@@ -2078,25 +2111,6 @@ ATF_TC_BODY(reset_outstanding, tc)
 	finish(t, t_held(2), UFS_OUT_RESPONSE, 0);
 	check_completed(t, 1, 0);
 	check_completed(t, 5, 0);
-}
-
-/*
- * Checks that the lists run and show nothing of a request from before the
- * reset, then resets again for the next case.
- */
-static void
-check_after_reset(struct tctx *t)
-{
-
-	ATF_CHECK_EQ(0, t_rd(t, 0x20));
-	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
-	ATF_CHECK_EQ(0, t_rd(t, 0x58));
-	ATF_CHECK_EQ(1, t_rd(t, 0x60));
-	ATF_CHECK_EQ(0, t_rd(t, 0x64));
-	ATF_CHECK_EQ(1, t_rd(t, 0x80));
-	ATF_CHECK_EQ(0, t_irqs(t));
-	t_wr(t, 0x34, 0);
-	t_up(t);
 }
 
 /* A reset while the controller reads a request or writes an answer */
@@ -2833,8 +2847,7 @@ ATF_TC_BODY(prdt_reset, tc)
 	t = prdt_new();
 	t_prdt(t, 0, 1, T_MEM_SIZE, 4096, 0);
 	task = take_task(t);
-	t_wr(t, 0x34, 0);
-	t_up(t);
+	(void)start_reset(t);
 	ATF_CHECK_EQ(UFS_XFER_BUS_ERROR, next_iov(t, task, 4096));
 	finish(t, task, UFS_OUT_ABORTED, 0);
 	check_after_reset(t);
@@ -2844,8 +2857,7 @@ ATF_TC_BODY(prdt_reset, tc)
 	move_prdt(t, T_MEM_SIZE - 16, 16);
 	t_utrd(t, 0)->prdt_length = 2;
 	(void)take_task(t);
-	t_wr(t, 0x34, 0);
-	t_up(t);
+	(void)start_reset(t);
 	ATF_CHECK_EQ(UFS_XFER_BUS_ERROR, ufshci_task_copy(t->pi->pi_arg, task,
 	    buf, sizeof(buf), false));
 	finish(t, task, UFS_OUT_ABORTED, 0);
@@ -3356,12 +3368,11 @@ ATF_TC_BODY(ia_dropped, tc)
 	check_ia(t, false, false);
 	ATF_CHECK_EQ(0, timer_msecs());
 
-	t_wr(t, 0x34, 0);
-	t_up(t);
-	t_wr(t, 0x4c, 0x81010164);
-	(void)t_irqs(t);
+	(void)start_reset(t);
 	finish(t, t_held(1), UFS_OUT_RESPONSE, 0);
 	finish(t, t_held(2), UFS_OUT_OCS, 0x03);
+	check_after_reset(t);
+	t_wr(t, 0x4c, 0x81000164);
 	check_ia(t, false, false);
 	ATF_CHECK_EQ(0, timer_msecs());
 }
@@ -5842,6 +5853,7 @@ ATF_TC_BODY(scsi_bad_buffer, tc)
 		check_unanswered(t, 5);
 		t_wr(t, 0x34, 0);
 		t_up(t);
+		ATF_CHECK_EQ(0x62900, test_unit_ready(t, 0));
 	}
 	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
 }
@@ -7928,12 +7940,12 @@ ATF_TC_BODY(reset_during_read, tc)
 	put_read(t, 0, 100, 1);
 	ring(t, 1);
 	ATF_REQUIRE_EQ(1, blk_npending());
-	t_wr(t, 0x34, 0);
-	t_up(t);
+	(void)start_reset(t);
 	(void)t_irqs(t);
 	blk_done(0, 0, 0);
 	ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
 	check_after_reset(t);
+	ATF_CHECK_EQ(0x62900, test_unit_ready(t, 0));
 	ring(t, 1);
 	do_blk(BLK_READ, 100, 1);
 	ATF_CHECK_EQ(0, ended(t, 0));
@@ -9159,17 +9171,13 @@ ATF_TC_BODY(tm_hce_reset, tc)
 	t_tm(t, 0, ABORT_TASK, 0, 0);
 	t_tm(t, 5, LUN_RESET, 0, 0);
 	memcpy(saved, t_utmrd(t, 0), sizeof(saved));
-	t_wr(t, 0x34, 0);
+	(void)start_reset(t);
 	ATF_CHECK_EQ(0, t_rd(t, 0x78));
-	t_up(t);
-	(void)t_irqs(t);
 	/* A slot whose old request still waits takes no new one. */
 	ring_tm(t, 0x21);
 	ATF_CHECK_EQ(0, t_rd(t, 0x78));
-	while (blk_npending() > 0)
-		blk_done(0, 0, 0);
+	do_blk(BLK_READ, 100, 1);
 	ATF_CHECK_EQ(0, memcmp(saved, t_utmrd(t, 0), sizeof(saved)));
-	ATF_CHECK_EQ(0, t_rd(t, 0x78));
 	check_after_reset(t);
 	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
 	ATF_CHECK_EQ(0x00, tm(t, 5, LUN_RESET, 0, 0));
@@ -9239,6 +9247,1985 @@ ATF_TC_BODY(tm_bus_error, tc)
 	ATF_CHECK_EQ(1u << 17, t_rd(t, 0x20));
 	ATF_CHECK_EQ(1, t_rd(t, 0x78));
 	ATF_CHECK_EQ(-1, tm_service(t, 0));
+}
+
+/*
+ * Cleared slots, stopped lists and resets.  UFSHCI sections 5.3.5, 5.4.4,
+ * 5.4.5, 5.5.4 and 5.5.5, UFS 2.2 sections 7.1.3 and 7.1.5.
+ */
+
+/* Checks that slot is free although its command has no answer. */
+static void
+check_cleared(struct tctx *t, int slot)
+{
+
+	ATF_CHECK_EQ(0x0f, t_utrd(t, slot)->overall_command_status);
+	ATF_CHECK_EQ(0, t_resp(t, slot)[0]);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58) & (1u << slot));
+	ATF_CHECK_EQ(1u << slot, t_rd(t, 0x64) & (1u << slot));
+	t_wr(t, 0x64, 1u << slot);
+}
+
+static void
+clear_slots(struct tctx *t, uint32_t slots)
+{
+
+	t_wr(t, 0x5c, ~slots);
+}
+
+/* Checks that there was no interrupt and no reason for one. */
+static void
+check_quiet(struct tctx *t)
+{
+
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0, t_irqs(t));
+}
+
+/* A read of 300 blocks, which needs three requests to block_if */
+static void
+put_split(struct tctx *t, int slot)
+{
+
+	put_read(t, slot, 1000, 300);
+	t_prdt(t, slot, 300, T_DATA, BLOCK, BLOCK);
+}
+
+ATF_TC_WITHOUT_HEAD(utrlclr_after_abort);
+ATF_TC_BODY(utrlclr_after_abort, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	check_unanswered(t, 1);
+	t_wr(t, 0x20, UTMRCS);
+	(void)t_irqs(t);
+	clear_slots(t, 1u << 1);
+	ATF_CHECK_EQ(1, t_rd(t, 0x58));
+	ATF_CHECK_EQ(2, t_rd(t, 0x64) & 2);
+	ATF_CHECK_EQ(0, t_rd(t, 0x5c));			/* write only */
+	check_quiet(t);
+	check_cleared(t, 1);
+
+	/* The slot can be used again. */
+	put_read(t, 1, 500, 1);
+	ring(t, 1u << 1);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+ATF_TC_WITHOUT_HEAD(utrlclr_queued);
+ATF_TC_BODY(utrlclr_queued, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	clear_slots(t, 1u << 1);
+	check_cleared(t, 1);
+	check_quiet(t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, blk_npending());
+	ATF_CHECK_EQ(0, blk_count());
+
+	/* Commands start that waited for the one that is gone. */
+	put_read(t, 1, 200, 1);
+	set_attr(t, 1, ORDERED);
+	put_read(t, 2, 300, 1);
+	ring(t, 0x7);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	clear_slots(t, 1u << 1);
+	check_cleared(t, 1);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_blk(1, BLK_READ, 300, 1);
+
+	/* An abort that waits for a running command does not wait longer. */
+	put_read(t, 4, 101, 1);
+	ring(t, 1u << 4);
+	t_tm(t, 0, ABORT_TASK, 0, 2);
+	clear_slots(t, 1u << 4);
+	check_cleared(t, 4);
+	check_tm_waits(t, 0);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	do_blk(BLK_READ, 100, 1);
+
+	/* The last LU */
+	t = new_ready("/a.img,lun.7.path=/b.img");
+	put10(t, 0, 7, 0x28, 100, 1);
+	put10(t, 1, 7, 0x28, 101, 1);
+	ring(t, 0x3);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	clear_slots(t, 1u << 1);
+	check_cleared(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+ATF_TC_WITHOUT_HEAD(utrlclr_running);
+ATF_TC_BODY(utrlclr_running, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	clear_slots(t, 1u << 0);
+	check_unanswered(t, 0);
+	/* Neither a second write nor the doorbell changes that. */
+	clear_slots(t, 1u << 0);
+	ring(t, 1);
+	check_unanswered(t, 0);
+	ATF_CHECK_EQ(1, blk_npending());
+	blk_done(0, 0, 0);
+	check_cleared(t, 0);
+	check_quiet(t);
+
+	/* The other command goes on, and the slot can be used again. */
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ring(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+
+	/* It ends the same way when its I/O fails. */
+	ring(t, 1);
+	clear_slots(t, 1);
+	t_wr(t, 0x20, 1);
+	(void)t_irqs(t);
+	blk_done(0, EIO, 0);
+	check_cleared(t, 0);
+	check_quiet(t);
+}
+
+/* Bits that are 1, slots that are free, and a list that does not run */
+ATF_TC_WITHOUT_HEAD(utrlclr_ignored);
+ATF_TC_BODY(utrlclr_ignored, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_wr(t, 0x5c, 0xffffffff);
+	check_unanswered(t, 0);
+	check_unanswered(t, 1);
+	/* Only a slot that had a command gets a notification. */
+	t_wr(t, 0x5c, 0);
+	ATF_CHECK_EQ(1, t_rd(t, 0x58));
+	ATF_CHECK_EQ(2, t_rd(t, 0x64));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	ATF_CHECK_EQ(3, t_rd(t, 0x64));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* After a bus error both lists are stopped, with some bits set. */
+	t = new_busy("/a.img");
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	t_wr(t, 0x70, 0x40000000);			/* UTMRLBA */
+	ring_tm(t, 1u << 2);
+	ATF_REQUIRE_EQ(0, t_rd(t, 0x60));
+	ATF_REQUIRE_EQ(0, t_rd(t, 0x80));
+	t_wr(t, 0x5c, 0);
+	t_wr(t, 0x7c, 0);
+	ATF_CHECK_EQ(3, t_rd(t, 0x58));
+	ATF_CHECK_EQ(4, t_rd(t, 0x78));
+	ATF_CHECK_EQ(0, t_rd(t, 0x64));
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+/* UFSHCI 7.2.3: a cleared command is no completion. */
+ATF_TC_WITHOUT_HEAD(utrlclr_aggregation);
+ATF_TC_BODY(utrlclr_aggregation, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	t_utrd(t, 0)->interrupt = 0;
+	ring(t, 0x3);
+	t_wr(t, 0x64, 0x3);
+	t_wr(t, 0x4c, 0x81010164);
+	t_wr(t, 0x20, 1);
+	(void)t_irqs(t);
+	clear_slots(t, 0x3);
+	do_blk(BLK_READ, 100, 1);
+	check_cleared(t, 0);
+	check_cleared(t, 1);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+	run_regular(t, 0);
+	check_ia(t, true, true);
+}
+
+ATF_TC_WITHOUT_HEAD(utrlclr_split);
+ATF_TC_BODY(utrlclr_split, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_split(t, 0);
+	ring(t, 1);
+	clear_slots(t, 1);
+	do_blk(BLK_READ, 1000, 128);
+	check_cleared(t, 0);
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* The same without the flush after a write */
+	put_write(t, 0, 100, 1);
+	set_attr(t, 0, ORDERED);
+	ATF_REQUIRE_EQ(0, set_mode(t, 0, 0));
+	ring(t, 1);
+	clear_slots(t, 1);
+	do_blk(BLK_WRITE, 100, 1);
+	check_cleared(t, 0);
+	ATF_CHECK_EQ(0, blk_npending());
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+}
+
+static void *
+clear_slot_0(void *arg)
+{
+
+	clear_slots(arg, 1);
+	return (NULL);
+}
+
+static void
+clear_while_writing(void *arg)
+{
+
+	/* The response of slot 0 is not written yet. */
+	run_on_other_vcpu(clear_slot_0, arg);
+	check_unanswered(arg, 0);
+}
+
+static void
+clear_while_returning(void *arg)
+{
+
+	/* Slot 0 is free, so there is nothing to clear. */
+	ATF_CHECK_EQ(0, ended(arg, 0));
+	run_on_other_vcpu(clear_slot_0, arg);
+	ATF_CHECK_EQ(0, t_rd(arg, 0x64));
+}
+
+static void *
+abort_slot_1(void *arg)
+{
+
+	t_tm(arg, 0, ABORT_TASK, 0, 1);
+	return (NULL);
+}
+
+static void
+abort_while_clearing(void *arg)
+{
+
+	/* The device layer is not done with slot 1 yet. */
+	run_on_other_vcpu(abort_slot_1, arg);
+	check_tm_waits(arg, 0);
+}
+
+ATF_TC_WITHOUT_HEAD(utrlclr_while_ending);
+ATF_TC_BODY(utrlclr_while_ending, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	t_wr(t, 0x20, 1);
+	(void)t_irqs(t);
+	put_read(t, 0, 100, 1);
+	ring(t, 1);
+	t_on_map(clear_while_writing, t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	ATF_CHECK_EQ(1, t_rd(t, 0x64));
+	check_quiet(t);
+	t_wr(t, 0x64, 1);
+
+	ring(t, 1);
+	t_on_done(clear_while_returning, t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(1, t_irqs(t));
+
+	/* An abort waits for a command that is removed from the queue. */
+	put_read(t, 1, 101, 1);
+	ring(t, 0x3);
+	t_on_done(abort_while_clearing, t);
+	clear_slots(t, 1u << 1);
+	check_cleared(t, 1);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+static void
+reuse_slot_1(void *arg)
+{
+	struct tctx *t = arg;
+
+	/* The command in slot 1 ends when it is its turn. */
+	check_unanswered(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_cleared(t, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+	/* The new one in slot 1 waits too. */
+	ring(t, 0x3);
+}
+
+/*
+ * A slot is cleared, and before its command is removed from the queue, the
+ * command ends and the slot gets a new one.
+ */
+ATF_TC_WITHOUT_HEAD(utrlclr_slot_reused);
+ATF_TC_BODY(utrlclr_slot_reused, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_on_cancel(reuse_slot_1, t);
+	clear_slots(t, 1u << 1);
+	ATF_CHECK_EQ(1, blk_count());			/* the new slot 0 */
+	check_unanswered(t, 0);
+	check_unanswered(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 1));
+}
+
+static void *
+abort_and_clear(void *arg)
+{
+	struct tctx *t = arg;
+
+	/* No queue has the command. */
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	clear_slots(t, 1u << 1);
+	check_unanswered(t, 1);
+	/* The slot takes nothing new until the bit is 0. */
+	t_ring(t, 1u << 1);
+	return (NULL);
+}
+
+static void
+abort_while_fetching(void *arg)
+{
+
+	run_on_other_vcpu(abort_and_clear, arg);
+}
+
+/* An abort overtakes a command that the controller still fetches. */
+ATF_TC_WITHOUT_HEAD(utrlclr_not_queued);
+ATF_TC_BODY(utrlclr_not_queued, tc)
+{
+	struct tctx *t;
+
+	/* Alone, and behind a command that runs */
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	t_on_map(abort_while_fetching, t);
+	ring(t, 1u << 1);
+	check_cleared(t, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+
+	ring(t, 1);
+	t_on_map(abort_while_fetching, t);
+	ring(t, 1u << 1);
+	check_unanswered(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_cleared(t, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* A command that does no I/O, and a query */
+	t_cdb(t, 1, 0, CDB(0x12, 0, 0, 0, 36), T_IN, DATA(1), 36);
+	memset(t_mem(t, DATA(1)), T_FILL, 36);
+	t_on_map(abort_while_fetching, t);
+	ring(t, 1u << 1);
+	check_cleared(t, 1);
+	ATF_CHECK_EQ(T_FILL, *(uint8_t *)t_mem(t, DATA(1)));
+	t_nop(t, 1);
+	t_on_map(abort_while_fetching, t);
+	ring(t, 1u << 1);
+	check_cleared(t, 1);
+
+	/* A bad address of a command that was given up is no bus error. */
+	t_wr(t, 0x20, 0xffffffff);
+	t_utrd(t, 1)->utp_command_descriptor_base_address = T_MEM_SIZE;
+	t_on_map(abort_while_fetching, t);
+	t_ring(t, 1u << 1);
+	ATF_CHECK_EQ(UTMRCS, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	ATF_CHECK_EQ(1, t_rd(t, 0x60));
+}
+
+static void *
+clear_tms(void *arg)
+{
+
+	t_wr(arg, 0x7c, 0);
+	return (NULL);
+}
+
+static void
+clear_tms_while_fetching(void *arg)
+{
+
+	run_on_other_vcpu(clear_tms, arg);
+}
+
+/* UFSHCI 5.5.4 */
+ATF_TC_WITHOUT_HEAD(utmrlclr);
+ATF_TC_BODY(utmrlclr, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	t_tm(t, 3, QUERY_TASK, 5, 0);
+	t_tm(t, 7, LUN_RESET, 0, 0);
+	ATF_CHECK_EQ(0x09, tm_answer(t, 3));
+	t_wr(t, 0x20, UTMRCS);
+	(void)t_irqs(t);
+	t_wr(t, 0x7c, 0xffffffff);
+	check_tm_waits(t, 0);
+	check_tm_waits(t, 7);
+	/* A request that runs keeps its bit, as a command does. */
+	t_wr(t, 0x7c, ~(1u << 0 | 1u << 3 | 1u << 7));
+	ATF_CHECK_EQ(0, t_rd(t, 0x7c));			/* write only */
+	check_tm_waits(t, 0);
+	check_tm_waits(t, 7);
+	ring_tm(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+	ATF_CHECK_EQ(-1, tm_service(t, 7));
+	ATF_CHECK_EQ(0, t_utmrd(t, 0)->response_upiu[0]);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	ATF_CHECK_EQ(1, t_rd(t, 0x20));
+	ATF_CHECK_EQ(1, t_irqs(t));
+	/* The clear of a slot has no effect on the device. */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 7, ABORT_TASK, 0, 0));
+
+	/* A bad address of a request that was given up is no bus error. */
+	t_wr(t, 0x20, 0xffffffff);
+	t_wr(t, 0x70, 0x40000000);
+	t_on_map(clear_tms_while_fetching, t);
+	ring_tm(t, 1u << 2);
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	ATF_CHECK_EQ(1, t_rd(t, 0x80));
+}
+
+/* UFSHCI 5.4.3 and 5.4.5 */
+ATF_TC_WITHOUT_HEAD(utrlrsr_stop);
+ATF_TC_BODY(utrlrsr_stop, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_wr(t, 0x60, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x60));
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	put_read(t, 2, 300, 1);
+	ring(t, 1u << 2);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));			/* not accepted */
+	ATF_CHECK_EQ(1, blk_npending());
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+	ATF_CHECK_EQ(0, t_rd(t, 0x64));
+
+	/* The list cannot run again before it has stopped, 5.3.4. */
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));		/* no UTRLRDY */
+	t_wr(t, 0x60, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x60));
+	t_ring(t, 0x7);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+
+	/* Both accepted commands are answered. */
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, t_utrd(t, 0)->overall_command_status);
+	ATF_CHECK_EQ(1, t_rd(t, 0x64));
+	ATF_CHECK_EQ(1, t_rd(t, 0x20));
+	ATF_CHECK_EQ(1, t_irqs(t));
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	t_wr(t, 0x60, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x60));
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, t_utrd(t, 1)->overall_command_status);
+	ATF_CHECK_EQ(3, t_rd(t, 0x64));
+	ATF_CHECK_EQ(1, t_irqs(t));
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 2)->overall_command_status);
+
+	/* The three slots work after a restart. */
+	t_wr(t, 0x60, 1);
+	ATF_CHECK_EQ(1, t_rd(t, 0x60));
+	ATF_CHECK_EQ(0, t_rd(t, 0x64));
+	ring(t, 0x7);
+	ATF_CHECK_EQ(0x7, t_rd(t, 0x58));
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(0, ended(t, 2));
+}
+
+/* Slots without a command that runs: aborted, cleared and idle ones */
+ATF_TC_WITHOUT_HEAD(utrlrsr_stop_idle);
+ATF_TC_BODY(utrlrsr_stop_idle, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	clear_slots(t, 1);
+	t_wr(t, 0x20, 0xffffffff);
+	(void)t_irqs(t);
+	t_wr(t, 0x60, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	/* A cleared command is not answered after a stop either. */
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+	ATF_CHECK_EQ(1, t_rd(t, 0x64));
+	check_quiet(t);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+
+	t_wr(t, 0x60, 1);
+	t_wr(t, 0x60, 0);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));		/* nothing runs */
+	t_wr(t, 0x60, 1);
+	ATF_CHECK_EQ(1, t_rd(t, 0x60));
+	ring(t, 0x3);
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 1));
+}
+
+/* UFSHCI 5.5.3 and 5.5.5 */
+ATF_TC_WITHOUT_HEAD(utmrlrsr_stop);
+ATF_TC_BODY(utmrlrsr_stop, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	t_tm(t, 1, ABORT_TASK, 0, 0);
+	t_wr(t, 0x7c, ~(1u << 1));
+	t_wr(t, 0x80, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x80));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	ATF_CHECK_EQ(0xb, t_rd(t, 0x30));		/* no UTMRLRDY */
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+	t_wr(t, 0x80, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x80));
+	t_tm(t, 2, ABORT_TASK, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+
+	/* The transfer request list runs on. */
+	ATF_CHECK_EQ(3, t_rd(t, 0x58));
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(-1, tm_service(t, 1));
+	ATF_CHECK_EQ(-1, tm_service(t, 2));
+	ATF_CHECK_EQ(1 | UTMRCS, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	t_wr(t, 0x80, 1);
+	ATF_CHECK_EQ(1, t_rd(t, 0x80));
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 2, ABORT_TASK, 0, 0));
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+}
+
+/* UFSHCI 5.3.4: a list that runs is ready while it has a free slot. */
+ATF_TC_WITHOUT_HEAD(ready_full_lists);
+ATF_TC_BODY(ready_full_lists, tc)
+{
+	struct tctx *t;
+	int slot;
+
+	t = new_ready("/a.img");
+	for (slot = 0; slot < 32; slot++)
+		put_read(t, slot, 100 + 2 * slot, 1);
+	ring(t, 0x7fffffff);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	ring(t, 1u << 31);
+	ATF_CHECK_EQ(0xffffffff, t_rd(t, 0x58));
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));		/* no UTRLRDY */
+	ATF_CHECK_EQ(1, t_rd(t, 0x60));
+
+	/* A slot is free when its command has ended or was cleared. */
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	ring(t, 1);
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	clear_slots(t, 1u << 31);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	ring(t, 1u << 31);
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	clear_slots(t, 1u << 1);
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));		/* it runs */
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	ring(t, 1u << 1);
+
+	/* An abort frees no slot. */
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 31));
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	clear_slots(t, 1u << 31);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+
+	/* The task management list is full while all requests wait. */
+	ring(t, 1u << 31);
+	for (slot = 0; slot < 7; slot++)
+		t_tm(t, slot, ABORT_TASK, 0, 2);
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	t_tm(t, 7, ABORT_TASK, 0, 2);
+	ATF_CHECK_EQ(0xff, t_rd(t, 0x78));
+	ATF_CHECK_EQ(0x9, t_rd(t, 0x30));		/* no UTMRLRDY */
+	ATF_CHECK_EQ(1, t_rd(t, 0x80));
+	blk_done(blk_index(104), 0, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 7));
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+
+	/* A list that is stopped has no slot in use when nothing runs. */
+	ring(t, 1u << 2);
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	t_wr(t, 0x60, 0);
+	ATF_CHECK_EQ(0xd, t_rd(t, 0x30));
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+}
+
+#define	NREGS	(sizeof(struct ufshci_registers) / 4)
+
+static void
+read_regs(struct tctx *t, uint32_t regs[NREGS])
+{
+	size_t i;
+
+	for (i = 0; i < NREGS; i++)
+		regs[i] = t_rd(t, i * 4);
+}
+
+/* Checks all registers against regs, but expects hce in HCE. */
+static void
+check_regs(struct tctx *t, const uint32_t regs[NREGS], uint32_t hce)
+{
+	uint32_t expected, value;
+	size_t i;
+
+	for (i = 0; i < NREGS; i++) {
+		expected = i * 4 == 0x34 ? hce : regs[i];
+		value = t_rd(t, i * 4);
+		ATF_CHECK_EQ_MSG(expected, value, "register %#zx is %#x, "
+		    "not %#x", i * 4, value, expected);
+	}
+}
+
+/* Gives a value to every register that the guest can write. */
+static void
+write_regs(struct tctx *t)
+{
+	size_t i;
+
+	for (i = 0; i < NREGS; i++)
+		if (i * 4 != 0x34)
+			t_wr(t, i * 4, 0xffffffff);
+}
+
+/* UFSHCI 5.3.5 */
+ATF_TC_WITHOUT_HEAD(hce_idle);
+ATF_TC_BODY(hce_idle, tc)
+{
+	uint32_t regs[NREGS];
+	struct tctx *other, *t;
+
+	other = new_busy("/b.img");
+	t = t_new("/a.img");
+	ATF_REQUIRE(t != NULL);
+	read_regs(t, regs);
+	t_up(t);
+	t_nop(t, 0);
+	t_ring(t, 1);
+	check_completed(t, 0, 0);
+	write_regs(t);
+	(void)t_resets();
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x34));
+	check_regs(t, regs, 0);
+	ATF_CHECK_EQ(1, t_resets());
+	/* It is over: writing 0 again has no effect. */
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(0, t_resets());
+
+	/* Another device is not affected. */
+	ATF_CHECK_EQ(1, t_rd(other, 0x34));
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(other, 0));
+	ATF_CHECK_EQ(0, ended(other, 1));
+}
+
+ATF_TC_WITHOUT_HEAD(hce_busy);
+ATF_TC_BODY(hce_busy, tc)
+{
+	uint32_t regs[NREGS];
+	struct tctx *t;
+
+	t = t_new("/a.img");
+	ATF_REQUIRE(t != NULL);
+	read_regs(t, regs);
+	t_up(t);
+	(void)test_unit_ready(t, 0);
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	ring(t, 0x3);
+	(void)t_irqs(t);
+	(void)t_resets();
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(1, t_rd(t, 0x34));
+	t_wr(t, 0x34, 1);				/* ignored */
+	ATF_CHECK_EQ(1, blk_npending());
+	/* Only HCE shows that the reset is not complete. */
+	check_regs(t, regs, 1);
+	write_regs(t);
+	check_regs(t, regs, 1);
+	t_wr(t, 0x34, 0);
+	check_regs(t, regs, 1);
+	ATF_CHECK_EQ(0, t_resets());
+
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x34));
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 1)->overall_command_status);
+	ATF_CHECK_EQ(0, blk_npending());	/* the queued read is gone */
+	ATF_CHECK_EQ(1, t_resets());
+	check_regs(t, regs, 0);
+	check_after_reset(t);
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	ring(t, 0x3);
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 1));
+}
+
+/* All commands that run have to end, on all LUs. */
+ATF_TC_WITHOUT_HEAD(hce_busy_lus);
+ATF_TC_BODY(hce_busy_lus, tc)
+{
+	struct tctx *t;
+	int i, n;
+
+	t = new_ready("/a.img,lun.3.path=/b.img,lun.7.path=/c.img");
+	for (i = 0; i < 24; i++)
+		put10(t, i, i % 3 == 0 ? 0 : i % 3 == 1 ? 3 : 7,
+		    i % 2 == 0 ? 0x28 : 0x2a, 100 + 10 * i, 1);
+	/* Two more that wait, of the other task attributes */
+	put10(t, 24, 3, 0x35, 0, 0);
+	set_attr(t, 24, ORDERED);
+	put10(t, 25, 7, 0x28, 1000, 1);
+	set_attr(t, 25, HEAD);
+	ring(t, 0x3ffffff);
+	n = blk_npending();
+	ATF_REQUIRE_EQ(24, n);
+	(void)start_reset(t);
+	(void)t_irqs(t);
+	for (; n > 0; n--) {
+		ATF_REQUIRE_EQ(n, blk_npending());
+		ATF_CHECK_EQ(1, t_rd(t, 0x34));
+		/* An I/O error changes nothing. */
+		blk_done(n / 2, n % 5 == 0 ? EIO : 0, 0);
+	}
+	ATF_CHECK_EQ(0, t_rd(t, 0x34));
+	for (i = 0; i < 26; i++)
+		ATF_CHECK_EQ(0x0f, t_utrd(t, i)->overall_command_status);
+	check_after_reset(t);
+}
+
+ATF_TC_WITHOUT_HEAD(hce_split);
+ATF_TC_BODY(hce_split, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_split(t, 0);
+	ring(t, 1);
+	(void)start_reset(t);
+	(void)t_irqs(t);
+	do_blk(BLK_READ, 1000, 128);
+	ATF_CHECK_EQ(0, blk_npending());
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+	check_after_reset(t);
+
+	/* Between the data and the flush of a write */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	t_cdb(t, 0, 0, CDB10(0x2a, FUA, 100, 1), T_OUT, DATA(0), BLOCK);
+	ring(t, 1);
+	(void)start_reset(t);
+	(void)t_irqs(t);
+	do_blk(BLK_WRITE, 100, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+	check_after_reset(t);
+
+	/* An error of block_if itself */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	put_split(t, 0);
+	ring(t, 1);
+	do_blk(BLK_READ, 1000, 128);
+	(void)start_reset(t);
+	(void)t_irqs(t);
+	blk_done(0, EIO, 0);
+	ATF_CHECK_EQ(0, blk_npending());
+	check_after_reset(t);
+}
+
+/* UFSHCI 8.2.1 */
+ATF_TC_WITHOUT_HEAD(hce_after_bus_error);
+ATF_TC_BODY(hce_after_bus_error, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_nop(t, 2);
+	t_utrd(t, 2)->utp_command_descriptor_base_address = T_MEM_SIZE;
+	t_ring(t, 1u << 2);
+	ATF_REQUIRE_EQ(1u << 17, t_rd(t, 0x20));
+	ATF_REQUIRE_EQ(0, t_rd(t, 0x60));
+	ATF_CHECK_EQ(0x9, t_rd(t, 0x30));
+
+	/* The first step of the recovery leaves the lists stopped. */
+	t_wr(t, 0x90, 0x15);
+	ATF_CHECK_EQ(0x1, t_rd(t, 0x30));
+	(void)start_reset(t);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x34));
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+
+	/* The lists wait for the link. */
+	t_wr(t, 0x34, 1);
+	ATF_CHECK_EQ(0x8, t_rd(t, 0x30));
+	t_wr(t, 0x60, 1);
+	t_wr(t, 0x80, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x60));
+	ATF_CHECK_EQ(0, t_rd(t, 0x80));
+	t_wr(t, 0x34, 0);
+	(void)t_irqs(t);
+	check_after_reset(t);
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	put_read(t, 2, 300, 1);
+	ring(t, 1u << 2);
+	do_blk(BLK_READ, 300, 1);
+	ATF_CHECK_EQ(0, ended(t, 2));
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+}
+
+/* What was pending is gone at once, and nothing new comes. */
+ATF_TC_WITHOUT_HEAD(hce_interrupts);
+ATF_TC_BODY(hce_interrupts, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t->pi->pi_msix.enabled = 0;
+	t_wr(t, 0x4c, 0x81010264);
+	run_regular(t, 5);
+	ATF_REQUIRE_EQ(4, timer_msecs());
+	t_uic(t, 0x01, 0x15a8u << 16, 0);
+	t_wr(t, 0x24, 0x003f1fff);
+	ATF_REQUIRE(t_lintr(t));
+
+	(void)start_reset(t);
+	ATF_CHECK(!t_lintr(t));
+	ATF_CHECK_EQ(0, timer_msecs());
+	t_wr(t, 0x24, 0x003f1fff);
+	t_wr(t, 0x4c, 0x81010164);
+	timer_fire_late();
+	ATF_CHECK(!t_lintr(t));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x34));
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	timer_fire_late();
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0, timer_msecs());
+	ATF_CHECK(!t_lintr(t));
+}
+
+/* A reset while another thread writes a response, or has just done so */
+ATF_TC_WITHOUT_HEAD(hce_while_ending);
+ATF_TC_BODY(hce_while_ending, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_on_map(reset_on_other_vcpu, t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, t_irqs(t));
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 1)->overall_command_status);
+	ATF_CHECK_EQ(0, blk_npending());
+	check_after_reset(t);
+
+	/*
+	 * No request is left, but the thread that ended the last one still
+	 * has to start slot 1.
+	 */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	t_wr(t, 0x20, 1);
+	ring(t, 0x3);
+	(void)t_irqs(t);
+	t_on_done(reset_on_other_vcpu, t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(1, t_irqs(t));
+	ATF_CHECK_EQ(0, t_utrd(t, 0)->overall_command_status);
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 1)->overall_command_status);
+	ATF_CHECK_EQ(0, blk_npending());
+	check_after_reset(t);
+}
+
+static void
+fail_when_mapped(void *arg __unused)
+{
+
+	atf_tc_fail_nonfatal("the controller fetches a dropped request");
+}
+
+static void
+reset_before_next_slot(void *arg)
+{
+
+	reset_on_other_vcpu(arg);
+	t_on_map(fail_when_mapped, NULL);
+}
+
+/* A reset while another vCPU sends a request that enters no queue */
+ATF_TC_WITHOUT_HEAD(hce_during_query);
+ATF_TC_BODY(hce_during_query, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	t_wr(t, 0x20, 1);
+	(void)t_irqs(t);
+	t_query(t, 3, UFSHCI_QUERY_FUNC_STANDARD_WRITE_REQUEST,
+	    UFSHCI_QUERY_OPCODE_WRITE_ATTRIBUTE, 0x03, 0, 0, 5);
+	t_on_map(reset_on_other_vcpu, t);
+	ring(t, 1u << 3);
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 3)->overall_command_status);
+	check_after_reset(t);
+	/* The device was reset after the query. */
+	ATF_CHECK_EQ(0, read_attr(t, 0x03));
+
+	/* The thread that ran it still has to start the next slot. */
+	t_wr(t, 0x20, 1);
+	(void)t_irqs(t);
+	t_nop(t, 0);
+	t_nop(t, 1);
+	t_on_done(reset_before_next_slot, t);
+	ring(t, 0x3);
+	t_on_map(NULL, NULL);
+	ATF_CHECK_EQ(0, t_utrd(t, 0)->overall_command_status);
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 1)->overall_command_status);
+	ATF_CHECK_EQ(1, t_irqs(t));
+	check_after_reset(t);
+}
+
+/* A command that enters its queue after the reset has emptied it */
+ATF_TC_WITHOUT_HEAD(hce_late_command);
+ATF_TC_BODY(hce_late_command, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	t_wr(t, 0x20, 1);
+	(void)t_irqs(t);
+	put_read(t, 1, 101, 1);
+	t_on_map(reset_on_other_vcpu, t);
+	ring(t, 1u << 1);
+	ATF_CHECK_EQ(0, blk_npending());
+	check_after_reset(t);
+
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	t_wr(t, 0x20, 1);
+	(void)t_irqs(t);
+	put_read(t, 0, 100, 1);
+	set_attr(t, 1, ORDERED);
+	ring(t, 1);
+	t_on_map(reset_on_other_vcpu, t);
+	ring(t, 1u << 1);
+	ATF_CHECK_EQ(1, t_rd(t, 0x34));
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 1)->overall_command_status);
+	check_after_reset(t);
+}
+
+static void
+start_two_resets(void *arg)
+{
+
+	run_on_other_vcpu(start_reset, arg);
+	run_on_other_vcpu(start_reset, arg);
+}
+
+struct race {
+	struct tctx		*t;
+	pthread_barrier_t	start;
+};
+
+static void *
+race_hce(void *arg)
+{
+	struct race *race = arg;
+
+	pthread_barrier_wait(&race->start);
+	t_wr(race->t, 0x34, 0);
+	return (NULL);
+}
+
+/* Two vCPUs reset the controller.  It is reset once. */
+ATF_TC_WITHOUT_HEAD(hce_twice);
+ATF_TC_BODY(hce_twice, tc)
+{
+	struct race race;
+	struct tctx *t;
+	pthread_t vcpu;
+	int i;
+
+	t = new_busy("/a.img");
+	(void)t_resets();
+	start_two_resets(t);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(1, t_resets());
+	check_after_reset(t);
+
+	/* Both while the last command ends */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	t_wr(t, 0x20, 1);
+	ring(t, 0x1);
+	(void)t_irqs(t);
+	t_on_done(start_two_resets, t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(1, t_resets());
+	(void)t_irqs(t);
+	check_after_reset(t);
+
+	race.t = t;
+	ATF_REQUIRE_EQ(0, pthread_barrier_init(&race.start, NULL, 2));
+	for (i = 0; i < 200; i++) {
+		ATF_REQUIRE_EQ(0, pthread_create(&vcpu, NULL, race_hce,
+		    &race));
+		(void)race_hce(&race);
+		ATF_REQUIRE_EQ(0, pthread_join(vcpu, NULL));
+		ATF_REQUIRE_EQ(0, t_rd(t, 0x34));
+		ATF_REQUIRE_EQ(1, t_resets());
+		t_up(t);
+	}
+}
+
+/* Sets saved and current mode pages.  See set_mode(). */
+static uint32_t
+set_saved_mode(struct tctx *t, uint8_t wce)
+{
+	uint8_t list[MODE_LEN];
+
+	memcpy(list, mode_sense(t, 0), sizeof(list));
+	list[MODE_CACHE + 2] = wce;
+	return (scsi_out(t, 0, CDB(0x55, 0x11, 0, 0, 0, 0, 0, 0, MODE_LEN),
+	    list, MODE_LEN));
+}
+
+/* The UIC commands that reset the device: DME_RESET, DME_ENDPOINTRESET */
+static const uint8_t uic_resets[] = { 0x14, 0x15 };
+
+/* What such a command sets in IS: UCCS, and for 15h ULLS and ULSS */
+static uint32_t
+uic_reset_status(uint8_t op)
+{
+
+	return (op == 0x15 ? 1u << 10 | 1u << 8 | 1u << 7 : 1u << 10);
+}
+
+/* Checks that such a command is complete, and starts the link again. */
+static void
+end_uic_reset(struct tctx *t, uint8_t op)
+{
+
+	ATF_CHECK_EQ(uic_reset_status(op), t_rd(t, 0x20));
+	ATF_CHECK_EQ(1, t_rd(t, 0x34));
+	ATF_CHECK_EQ(0x8, t_rd(t, 0x30));		/* only UCRDY */
+	ATF_CHECK_EQ(0, t_uic(t, 0x16, 0, 0));
+	ATF_CHECK_EQ(0x1, t_rd(t, 0x30) & 0x1);
+	t_wr(t, 0x20, 0xffffffff);
+}
+
+static const uint8_t reset_luns[] = { 0, 3, 0x81, 0xb0, 0xc4, 0xd0 };
+
+/* Changes what a reset restores, and what it keeps, UFS 2.2 table 7-3. */
+static void
+change_device(struct tctx *t)
+{
+	size_t i;
+
+	for (i = 0; i < nitems(reset_luns); i++)
+		(void)take_ua(t, reset_luns[i]);
+	ATF_CHECK_EQ(0, write_attr(t, 0x0a, 2));	/* bRefClkFreq */
+	ATF_CHECK_EQ(0, write_attr(t, 0x03, 5));	/* bActiveICCLevel */
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x04));
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x08));
+	/* The saved mode pages have WCE = 0, the current ones RCD = 1. */
+	ATF_REQUIRE_EQ(0, set_saved_mode(t, 0));
+	ATF_REQUIRE_EQ(0, set_mode(t, RCD, 0));
+}
+
+/* Checks a device after change_device() and a reset. */
+static void
+check_device(struct tctx *t, uint8_t removal)
+{
+	size_t i;
+
+	for (i = 0; i < nitems(reset_luns); i++) {
+		ATF_CHECK_EQ_MSG(UA_RESET, take_ua(t, reset_luns[i]), "LUN %#x",
+		    reset_luns[i]);
+		ATF_CHECK_EQ(0, take_ua(t, reset_luns[i]));
+	}
+	ATF_CHECK_EQ(2, read_attr(t, 0x0a));
+	ATF_CHECK_EQ(0, read_attr(t, 0x03));
+	ATF_CHECK_EQ(1, read_flag(t, 0x04));
+	ATF_CHECK_EQ(removal, read_flag(t, 0x08));
+	ATF_CHECK_EQ(0x11, read_attr(t, 0x02));
+	ATF_CHECK_EQ(0, mode_sense(t, 0)[MODE_CACHE + 2] & (WCE | RCD));
+}
+
+/* UFS 2.2 tables 7-2 and 7-3, for HCE and for the UIC commands */
+ATF_TC_WITHOUT_HEAD(reset_attributes);
+ATF_TC_BODY(reset_attributes, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	t = new_running("/a.img,lun.3.path=/b.img");
+	change_device(t);
+	ufs_dev_set_power_mode(t_dev(), 0x22);
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x34));
+	t_up(t);
+	check_device(t, 1);
+
+	for (i = 0; i < nitems(uic_resets); i++) {
+		change_device(t);
+		ufs_dev_set_power_mode(t_dev(), 0x22);
+		t_wr(t, 0x20, 0xffffffff);
+		t_wr(t, 0x90, uic_resets[i]);
+		end_uic_reset(t, uic_resets[i]);
+		/* Only an EndPointReset ends the resource removal. */
+		check_device(t, uic_resets[i] != 0x15);
+	}
+}
+
+ATF_TC_WITHOUT_HEAD(tm_pending_reset);
+ATF_TC_BODY(tm_pending_reset, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	check_tm_waits(t, 0);
+	(void)start_reset(t);
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+	ATF_CHECK_EQ(0, t_utmrd(t, 0)->response_upiu[0]);
+	check_after_reset(t);
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+
+	/* A slot that was cleared, and a list that was stopped */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	ring(t, 0x3);
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	t_wr(t, 0x7c, 0);
+	clear_slots(t, 1);
+	t_wr(t, 0x60, 0);
+	t_wr(t, 0x80, 0);
+	(void)start_reset(t);
+	(void)t_irqs(t);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+	ATF_CHECK_EQ(0, t_rd(t, 0x64));
+	check_after_reset(t);
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+/*
+ * A reset comes while an abort is fetched.  The abort must not remove a command
+ * of the new session that has the same tag.
+ */
+ATF_TC_WITHOUT_HEAD(hce_old_abort);
+ATF_TC_BODY(hce_old_abort, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(canceling); i++) {
+		t = new_ready("/a.img");
+		t_wr(t, 0x20, 1);
+		(void)t_irqs(t);
+		put_read(t, 0, 100, 1);
+		put_read(t, 1, 101, 1);
+		t_tm_put(t, 0, canceling[i], 0, 1);
+		/* HCE must read 1 until the abort is over. */
+		t_on_map(reset_on_other_vcpu, t);
+		ring_tm(t, 1);
+		check_after_reset(t);
+		(void)test_unit_ready(t, 0);
+		ring(t, 0x3);
+		check_unanswered(t, 1);
+		do_blk(BLK_READ, 100, 1);
+		do_blk(BLK_READ, 101, 1);
+		ATF_CHECK_EQ(0, ended(t, 0));
+		ATF_CHECK_EQ(0, ended(t, 1));
+		ATF_CHECK_EQ(-1, tm_service(t, 0));
+	}
+}
+
+static void
+fail_when_done(void *arg __unused)
+{
+
+	atf_tc_fail_nonfatal("the controller took a command during a reset");
+}
+
+/*
+ * The UIC commands DME_RESET and DME_ENDPOINTRESET.  UFSHCI 5.3.1, 5.3.4 and
+ * 5.6.1 to 5.6.4, UFS 2.2 sections 7.1.3 and 7.1.5
+ */
+static void
+check_uic_reset(uint8_t op)
+{
+	uint32_t ie;
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	ie = t_rd(t, 0x24) | 1u << 10;
+	t_wr(t, 0x24, ie);
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	t_wr(t, 0x94, 0x15a8u << 16);
+	t_wr(t, 0x98, 0xff);
+	(void)t_resets();
+	t_wr(t, 0x90, op);
+	check_quiet(t);
+	ATF_CHECK_EQ(0x7, t_rd(t, 0x30));		/* no UCRDY */
+	ATF_CHECK_EQ(0xff, t_rd(t, 0x98) & 0xff);
+	ATF_CHECK_EQ(1, blk_npending());
+
+	/* A second UIC command is not taken, 5.3.4. */
+	t_wr(t, 0x90, 0x01);
+	t_wr(t, 0x90, 0x16);
+	t_wr(t, 0x90, 0x14);
+	t_wr(t, 0x90, 0x15);
+	ATF_CHECK_EQ(op, t_rd(t, 0x90));
+	check_quiet(t);
+
+	/* A request that comes now is lost as well. */
+	put_read(t, 2, 300, 1);
+	put_read(t, 3, 400, 1);
+	t_on_done(fail_when_done, NULL);
+	ring(t, 0xc);
+	t_on_done(NULL, NULL);
+	t_tm(t, 1, QUERY_TASK, 0, 0);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x58));
+	ATF_CHECK_EQ(0x3, t_rd(t, 0x78));
+	ATF_CHECK_EQ(1, blk_npending());
+	/* A slot that nobody runs is cleared at once. */
+	clear_slots(t, 1u << 3);
+	check_cleared(t, 3);
+
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(1, t_irqs(t));
+	ATF_CHECK_EQ(0, t_rd(t, 0x98) & 0xff);
+	ATF_CHECK_EQ(1, t_resets());
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* The controller goes on.  Forgotten requests keep their bits. */
+	end_uic_reset(t, op);
+	ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+	ATF_CHECK_EQ(ie, t_rd(t, 0x24));
+	ATF_CHECK_EQ(1, t_rd(t, 0x60));
+	ATF_CHECK_EQ(1, t_rd(t, 0x80));
+	check_unanswered(t, 0);
+	check_unanswered(t, 1);
+	check_unanswered(t, 2);
+	check_tm_waits(t, 0);
+	check_tm_waits(t, 1);
+	/* The other slots work already. */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	ring(t, 1u << 3);
+	do_blk(BLK_READ, 400, 1);
+	ATF_CHECK_EQ(0, ended(t, 3));
+	ATF_CHECK_EQ(0x00, tm(t, 2, QUERY_TASK, 0, 0));
+	clear_slots(t, 0x7);
+	check_cleared(t, 0);
+	check_cleared(t, 1);
+	check_cleared(t, 2);
+	t_wr(t, 0x7c, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+
+	/* All slots work again. */
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 1, QUERY_TASK, 0, 0));
+	ring(t, 0x7);
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(0, ended(t, 2));
+}
+
+ATF_TC_WITHOUT_HEAD(dme_reset);
+ATF_TC_BODY(dme_reset, tc)
+{
+
+	check_uic_reset(0x14);
+}
+
+ATF_TC_WITHOUT_HEAD(endpoint_reset);
+ATF_TC_BODY(endpoint_reset, tc)
+{
+
+	check_uic_reset(0x15);
+}
+
+/* The controller is not reset, but both ends of the link are. */
+ATF_TC_WITHOUT_HEAD(uic_reset_registers);
+ATF_TC_BODY(uic_reset_registers, tc)
+{
+	uint32_t regs[NREGS];
+	struct tctx *t;
+	size_t i;
+	uint8_t op;
+
+	for (i = 0; i < nitems(uic_resets); i++) {
+		op = uic_resets[i];
+		t = new_running("/a.img");
+		ATF_CHECK_EQ(0, t_uic(t, 0x02, 0x15a8u << 16, 7));
+		ATF_CHECK_EQ(0, t_uic(t, 0x04, 0x15a8u << 16, 9));
+		t_wr(t, 0x18, 0x1c01);
+		t_wr(t, 0x4c, 0x81000264);
+		t_wr(t, 0x20, 0xffffffff);
+		ATF_CHECK_EQ(0, t_uic(t, op, 0, 0));
+		read_regs(t, regs);
+		ATF_CHECK_EQ(0, t_uic(t, op, 0, 0));
+		check_regs(t, regs, 1);
+		ATF_CHECK_EQ(0x1c01, t_rd(t, 0x18));
+		ATF_CHECK_EQ(1, t_rd(t, 0x60));
+
+		end_uic_reset(t, op);
+		ATF_CHECK_EQ(0, t_uic(t, 0x01, 0x15a8u << 16, 0));
+		ATF_CHECK_EQ(2, t_rd(t, 0x9c));
+		ATF_CHECK_EQ(0, t_uic(t, 0x03, 0x15a8u << 16, 0));
+		ATF_CHECK_EQ(2, t_rd(t, 0x9c));
+
+		/* The aggregation of earlier completions goes on. */
+		t_wr(t, 0x20, 0xffffffff);
+		t_wr(t, 0x4c, 0x81010264);
+		run_regular(t, 0);
+		ATF_REQUIRE_EQ(4, timer_msecs());
+		ATF_CHECK_EQ(0, t_uic(t, op, 0, 0));
+		t_wr(t, 0x20, uic_reset_status(op));
+		ATF_CHECK_EQ(4, timer_msecs());
+		timer_fire();
+		ATF_CHECK_EQ(1, t_rd(t, 0x20));
+	}
+}
+
+/*
+ * The doorbells between the end of a reset and DME_LINKSTARTUP.  A request
+ * that is sent without a link is lost, but its bit stays set.
+ */
+ATF_TC_WITHOUT_HEAD(uic_reset_no_link);
+ATF_TC_BODY(uic_reset_no_link, tc)
+{
+	struct ufshci_utp_task_mgmt_req_desc saved[8];
+	struct tctx *t;
+	size_t i;
+	uint8_t op;
+	int slot;
+
+	for (i = 0; i < nitems(uic_resets); i++) {
+		op = uic_resets[i];
+		t = new_ready("/a.img");
+		put_read(t, 0, 100, 1);
+		put_test_unit_ready(t, 1);
+		t_nop(t, 2);
+		for (slot = 0; slot < 8; slot++)
+			t_tm_put(t, slot, LUN_RESET, 0, 0);
+		memcpy(saved, t_utmrd(t, 0), sizeof(saved));
+		t_wr(t, 0x20, 0xffffffff);
+		(void)t_irqs(t);
+		(void)blk_count();
+		ATF_CHECK_EQ(0, t_uic(t, op, 0, 0));
+
+		t_on_map(fail_when_mapped, NULL);
+		t_on_done(fail_when_done, NULL);
+		ring(t, 0x7);
+		ring(t, 0x7);
+		ring_tm(t, 0xff);
+		ATF_CHECK_EQ(0x7, t_rd(t, 0x58));
+		ATF_CHECK_EQ(0xff, t_rd(t, 0x78));
+		ATF_CHECK_EQ(0, t_rd(t, 0x64));
+
+		/* The start of the link does not send them again. */
+		end_uic_reset(t, op);
+		t_on_map(NULL, NULL);
+		t_on_done(NULL, NULL);
+		ATF_CHECK_EQ(0xb, t_rd(t, 0x30));	/* no UTMRLRDY */
+		ATF_CHECK_EQ(0x7, t_rd(t, 0x58));
+		ATF_CHECK_EQ(0xff, t_rd(t, 0x78));
+		check_quiet(t);
+		ATF_CHECK_EQ(0, blk_count());
+		for (slot = 0; slot < 3; slot++)
+			check_unanswered(t, slot);
+		ATF_CHECK_EQ(0, memcmp(saved, t_utmrd(t, 0), sizeof(saved)));
+
+		/* The next requests are normal I/O. */
+		put_read(t, 4, 200, 1);
+		ring(t, 1u << 4);
+		ATF_CHECK_EQ(UA_RESET, ended(t, 4));
+		ring(t, 1u << 4);
+		do_blk(BLK_READ, 200, 1);
+		ATF_CHECK_EQ(0, ended(t, 4));
+
+		/* UTRLCLR and UTMRLCLR free the slots. */
+		t_wr(t, 0x7c, ~(1u << 6));
+		ATF_CHECK_EQ(0xbf, t_rd(t, 0x78));
+		ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+		ATF_CHECK_EQ(0x00, tm(t, 6, QUERY_TASK, 0, 0));
+		clear_slots(t, 0x3);
+		check_cleared(t, 0);
+		check_cleared(t, 1);
+		ring(t, 0x1);
+		do_blk(BLK_READ, 100, 1);
+		ATF_CHECK_EQ(0, ended(t, 0));
+
+		/* So does a stop of the list. */
+		t_wr(t, 0x60, 0);
+		ATF_CHECK_EQ(0, t_rd(t, 0x58));
+		ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+		t_wr(t, 0x60, 1);
+		ATF_CHECK_EQ(1, t_rd(t, 0x60));
+		ring(t, 1u << 2);
+		check_completed(t, 2, 0);
+	}
+}
+
+/* Lists, slots and a bus error while the device waits for its reset */
+ATF_TC_WITHOUT_HEAD(uic_reset_lists);
+ATF_TC_BODY(uic_reset_lists, tc)
+{
+	struct tctx *t;
+	size_t i;
+	uint8_t op;
+
+	for (i = 0; i < nitems(uic_resets); i++) {
+		op = uic_resets[i];
+		/*
+		 * A command that runs is cleared: it keeps its bit until it
+		 * ends.
+		 */
+		t = new_busy("/a.img");
+		t_wr(t, 0x90, op);
+		clear_slots(t, 0x3);
+		check_cleared(t, 1);
+		check_unanswered(t, 0);
+		blk_done(0, 0, 0);
+		check_cleared(t, 0);
+		end_uic_reset(t, op);
+		ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+
+		/*
+		 * A stopped list is not ready before the old command has ended
+		 * and the link has started.
+		 */
+		ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+		t_wr(t, 0x20, 0xffffffff);
+		ring(t, 0x3);
+		t_wr(t, 0x90, op);
+		t_wr(t, 0x60, 0);
+		ATF_CHECK_EQ(0, t_rd(t, 0x58));
+		ATF_CHECK_EQ(0x5, t_rd(t, 0x30));
+		t_wr(t, 0x60, 1);
+		ATF_CHECK_EQ(0, t_rd(t, 0x60));
+		blk_done(0, 0, 0);
+		ATF_CHECK_EQ(0x8, t_rd(t, 0x30));
+		t_wr(t, 0x60, 1);
+		ATF_CHECK_EQ(0, t_rd(t, 0x60));
+		end_uic_reset(t, op);
+		ATF_CHECK_EQ(0xf, t_rd(t, 0x30));
+		ATF_CHECK_EQ(0, t_rd(t, 0x64));
+		ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+		t_wr(t, 0x60, 1);
+		ATF_CHECK_EQ(1, t_rd(t, 0x60));
+
+		/* Nothing of the split read is left after the reset. */
+		ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+		put_split(t, 0);
+		ring(t, 1);
+		t_wr(t, 0x20, 0xffffffff);
+		t_wr(t, 0x90, op);
+		do_blk(BLK_READ, 1000, 128);
+		ATF_CHECK_EQ(0, blk_npending());
+		end_uic_reset(t, op);
+		check_unanswered(t, 0);
+
+		/* After a bus error, only an HCE reset helps the lists. */
+		t_nop(t, 2);
+		t_utrd(t, 2)->utp_command_descriptor_base_address = T_MEM_SIZE;
+		t_ring(t, 1u << 2);
+		ATF_REQUIRE_EQ(1u << 17, t_rd(t, 0x20));
+		t_wr(t, 0x20, 0xffffffff);
+		t_wr(t, 0x90, op);
+		end_uic_reset(t, op);
+		ATF_CHECK_EQ(0x9, t_rd(t, 0x30));
+	}
+}
+
+struct uic_reset {
+	struct tctx	*t;
+	uint8_t		op;
+};
+
+static void *
+uic_reset_vcpu(void *arg)
+{
+	struct uic_reset *reset = arg;
+
+	t_wr(reset->t, 0x90, reset->op);
+	ATF_CHECK_EQ(0, t_rd(reset->t, 0x20));
+	return (NULL);
+}
+
+static void
+uic_reset_on_other_vcpu(void *arg)
+{
+
+	run_on_other_vcpu(uic_reset_vcpu, arg);
+}
+
+/* The device is reset while other threads use it. */
+ATF_TC_WITHOUT_HEAD(uic_reset_threads);
+ATF_TC_BODY(uic_reset_threads, tc)
+{
+	struct uic_reset reset;
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(uic_resets); i++) {
+		/* The response of slot 0 is being written. */
+		t = new_busy("/a.img");
+		reset.t = t;
+		reset.op = uic_resets[i];
+		t_on_map(uic_reset_on_other_vcpu, &reset);
+		do_blk(BLK_READ, 100, 1);
+		ATF_CHECK_EQ(0x3, t_rd(t, 0x58));
+		ATF_CHECK_EQ(0, t_rd(t, 0x64));
+		ATF_CHECK_EQ(0, t_irqs(t));
+		ATF_CHECK_EQ(0, blk_npending());
+		end_uic_reset(t, reset.op);
+		clear_slots(t, 0x3);
+		ATF_CHECK_EQ(0, t_rd(t, 0x58));
+
+		/* A query runs, and an abort is fetched. */
+		t_query(t, 3, UFSHCI_QUERY_FUNC_STANDARD_WRITE_REQUEST,
+		    UFSHCI_QUERY_OPCODE_WRITE_ATTRIBUTE, 0x03, 0, 0, 5);
+		t_on_map(uic_reset_on_other_vcpu, &reset);
+		ring(t, 1u << 3);
+		check_unanswered(t, 3);
+		clear_slots(t, 1u << 3);
+		check_cleared(t, 3);
+		end_uic_reset(t, reset.op);
+		ATF_CHECK_EQ(0, read_attr(t, 0x03));
+		t_wr(t, 0x20, 0xffffffff);
+		t_tm_put(t, 0, ABORT_TASK, 0, 0);
+		t_on_map(uic_reset_on_other_vcpu, &reset);
+		ring_tm(t, 1);
+		check_tm_waits(t, 0);
+		end_uic_reset(t, reset.op);
+	}
+}
+
+/* HCE = 0 comes before the end of a reset by a UIC command. */
+ATF_TC_WITHOUT_HEAD(hce_during_uic_reset);
+ATF_TC_BODY(hce_during_uic_reset, tc)
+{
+	uint32_t regs[NREGS];
+	struct tctx *t;
+	size_t i;
+	uint8_t op;
+
+	for (i = 0; i < nitems(uic_resets); i++) {
+		op = uic_resets[i];
+		t = t_new("/a.img,lun.3.path=/b.img");
+		ATF_REQUIRE(t != NULL);
+		read_regs(t, regs);
+		t_up(t);
+		change_device(t);
+		put_write(t, 1, 100, 1);
+		ring(t, 1u << 1);
+		t_wr(t, 0x20, 0xffffffff);
+		t_wr(t, 0x24, 0x003f1fff);
+		(void)t_irqs(t);
+		(void)t_resets();
+		t_wr(t, 0x90, op);
+		ring(t, 1u << 6);
+		(void)start_reset(t);
+		check_regs(t, regs, 1);
+		do_blk(BLK_WRITE, 100, 1);
+		/*
+		 * The controller is reset, so the UIC command has no
+		 * completion.
+		 */
+		check_regs(t, regs, 0);
+		ATF_CHECK_EQ(0, t_irqs(t));
+		ATF_CHECK_EQ(1, t_resets());
+		check_after_reset(t);
+		/* The device got both resets. */
+		check_device(t, op != 0x15);
+
+		/* It comes while the device is being reset. */
+		change_device(t);
+		t_wr(t, 0x20, 0xffffffff);
+		(void)t_irqs(t);
+		t_on_reset(reset_on_other_vcpu, t);
+		t_wr(t, 0x90, op);
+		check_regs(t, regs, 0);
+		check_after_reset(t);
+		check_device(t, op != 0x15);
+	}
+}
+
+struct late_reset {
+	struct tctx	*t;
+	pthread_t	vcpu;
+	sem_t		inside;
+	sem_t		go_on;
+};
+
+static void
+wait_in_cancel(void *arg)
+{
+	struct late_reset *late = arg;
+
+	sem_post(&late->inside);
+	wait_for(&late->go_on);
+}
+
+static void *
+late_reset_vcpu(void *arg)
+{
+	struct late_reset *late = arg;
+
+	t_on_cancel(wait_in_cancel, late);
+	t_wr(late->t, 0x34, 0);
+	return (NULL);
+}
+
+static void
+start_late_reset(void *arg)
+{
+	struct late_reset *late = arg;
+
+	ATF_REQUIRE_EQ(0, pthread_create(&late->vcpu, NULL, late_reset_vcpu,
+	    late));
+	wait_for(&late->inside);
+}
+
+/*
+ * The thread that resets the device for a UIC command is done before the one
+ * that wrote HCE = 0 has left the device layer.
+ */
+ATF_TC_WITHOUT_HEAD(hce_finished_late);
+ATF_TC_BODY(hce_finished_late, tc)
+{
+	struct late_reset late;
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(uic_resets); i++) {
+		t = new_ready("/a.img");
+		t_wr(t, 0x20, 0xffffffff);
+		(void)t_irqs(t);
+		late.t = t;
+		late.vcpu = NULL;
+		ATF_REQUIRE_EQ(0, sem_init(&late.inside, 0, 0));
+		ATF_REQUIRE_EQ(0, sem_init(&late.go_on, 0, 0));
+		t_on_reset(start_late_reset, &late);
+		t_wr(t, 0x90, uic_resets[i]);
+		ATF_REQUIRE(late.vcpu != NULL);
+		ATF_CHECK_EQ(1, t_rd(t, 0x34));
+		ATF_CHECK_EQ(0, t_rd(t, 0x20));
+		sem_post(&late.go_on);
+		ATF_REQUIRE_EQ(0, pthread_join(late.vcpu, NULL));
+		check_after_reset(t);
+		ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	}
+}
+
+/* The resets that a guest can start: HCE = 0, or a UIC command */
+#define	HCE_RESET	0
+static const uint8_t resets[] = { HCE_RESET, 0x14, 0x15 };
+
+static void
+start_device_reset(struct tctx *t, uint8_t reset)
+{
+
+	t_wr(t, 0x20, 0xffffffff);
+	(void)t_irqs(t);
+	if (reset != HCE_RESET)
+		t_wr(t, 0x90, reset);
+	else
+		t_wr(t, 0x34, 0);
+}
+
+/* Checks that the reset is complete, and gets the device ready for use. */
+static void
+end_device_reset(struct tctx *t, uint8_t reset)
+{
+
+	ATF_REQUIRE_EQ(0, blk_npending());
+	if (reset != HCE_RESET) {
+		end_uic_reset(t, reset);
+		clear_slots(t, 0xffffffff);
+		ATF_CHECK_EQ(0, t_rd(t, 0x58));
+		t_wr(t, 0x64, 0xffffffff);
+	} else
+		check_after_reset(t);
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+}
+
+/* UFS 2.2 table 7-2: the device is in the Active mode after a reset. */
+ATF_TC_WITHOUT_HEAD(reset_power_mode);
+ATF_TC_BODY(reset_power_mode, tc)
+{
+	static const uint8_t conditions[] = { 2, 3 };
+	struct tctx *t;
+	size_t i, j;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(resets); i++) {
+		for (j = 0; j < nitems(conditions); j++) {
+			ATF_REQUIRE_EQ(0, ssu(t, 0xd0, PC(conditions[j])));
+			ATF_CHECK_EQ(NOT_STARTED, read_1(t, 0));
+			start_device_reset(t, resets[i]);
+			end_device_reset(t, resets[i]);
+			ATF_CHECK_EQ(UA_RESET, read_1(t, 0));
+			ATF_CHECK_EQ(0, read_1(t, 0));
+			ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0xd0));
+			ATF_CHECK_EQ(0, test_unit_ready(t, 0xd0));
+		}
+	}
+}
+
+/* A change of the power mode ends early, and without its flushes. */
+ATF_TC_WITHOUT_HEAD(reset_power_change);
+ATF_TC_BODY(reset_power_change, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(resets); i++) {
+		/* It waits for a read that runs. */
+		t = new_ready("/a.img,lun.1.path=/b.img");
+		put_read_1(t, 0, 1, 100);
+		put_ssu(t, 1, 0xd0, PC(2));
+		ring(t, 0x3);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		ATF_CHECK_EQ(PRE_SLEEP, power_mode(t));
+		(void)blk_count();
+		start_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(1, t_rd(t, 0x34));
+		ATF_CHECK_EQ(0, t_rd(t, 0x20));
+		blk_done(0, 0, 0);
+		ATF_CHECK_EQ(0, blk_count());
+		end_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(0x0f, t_utrd(t, 1)->overall_command_status);
+
+		/* It flushes the first of two disks. */
+		ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0xd0));
+		(void)blk_count();
+		put_ssu(t, 1, 0xd0, PC(3));
+		ring(t, 1u << 1);
+		start_device_reset(t, resets[i]);
+		flush_lu(0, 0);
+		ATF_CHECK_EQ(1, blk_count());
+		end_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(UA_RESET, read_1(t, 0));
+		ATF_CHECK_EQ(0, read_1(t, 0));
+
+		/* The next change works. */
+		ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0xd0));
+		ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(2)));
+		ATF_CHECK_EQ(SLEEP, power_mode(t));
+	}
+}
+
+/* The disks are not flushed, so the mode has to stay as it was. */
+ATF_TC_WITHOUT_HEAD(utrlclr_power_change);
+ATF_TC_BODY(utrlclr_power_change, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	put_read_1(t, 0, 1, 100);
+	put_ssu(t, 1, 0xd0, PC(2));
+	ring(t, 0x3);
+	(void)blk_count();
+	clear_slots(t, 1u << 1);
+	check_unanswered(t, 1);
+	ATF_CHECK_EQ(PRE_SLEEP, power_mode(t));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 1));
+	check_cleared(t, 1);
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+	ATF_CHECK_EQ(0, read_1(t, 0));
+
+	/* From Sleep, and after the first flush */
+	ATF_REQUIRE_EQ(0, ssu(t, 0xd0, PC(2)));
+	put_ssu(t, 1, 0xd0, PC(3));
+	ring(t, 1u << 1);
+	clear_slots(t, 1u << 1);
+	ATF_CHECK_EQ(PRE_POWERDOWN, power_mode(t));
+	flush_lu(0, 0);
+	check_cleared(t, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+	ATF_CHECK_EQ(SLEEP, power_mode(t));
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	ATF_CHECK_EQ(0, read_1(t, 0));
+}
+
+/* A format of the device ends after the request that runs. */
+ATF_TC_WITHOUT_HEAD(reset_format);
+ATF_TC_BODY(reset_format, tc)
+{
+	struct t_disk disk = { .path = "/a.img", .size = 3 * UFS_BLOCK_SIZE,
+	    .sectsz = 512 };
+	struct tctx *t;
+	size_t i;
+
+	t_disk(&disk);
+	t = new_ready("/a.img,lun.1.path=/b.img,lun.2.path=/c.img");
+	for (i = 0; i < nitems(resets); i++) {
+		put_format(t, 0, 0xd0);
+		ring(t, 1);
+		do_format(t, 0, 0, 0, 3);
+		/* LU 1 has more than one request. */
+		check_zeros(0, 1, 0, FORMAT_BLOCKS);
+		(void)blk_count();
+		start_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(1, t_rd(t, 0x34));
+		blk_done(0, 0, 0);
+		ATF_CHECK_EQ(0, blk_count());
+		end_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+		ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0xd0));
+	}
+
+	/* The same for a slot that is cleared, and for one LU */
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 2));
+	t_wr(t, 0x64, 0xffffffff);
+	put_format(t, 0, 0xd0);
+	put_format(t, 1, 2);
+	t_cdb(t, 2, 0xd0, CDB(0x00), T_NONE, 0, 0);
+	put_ordered(t, 2);
+	ring(t, 0x7);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	/* The last command waits in the queue of the device. */
+	clear_slots(t, 1u << 2);
+	check_cleared(t, 2);
+	(void)blk_count();
+	clear_slots(t, 0x3);
+	blk_done(1, 0, 0);
+	check_cleared(t, 1);
+	check_unanswered(t, 0);
+	blk_done(0, 0, 0);
+	check_cleared(t, 0);
+	ATF_CHECK_EQ(0, blk_count());
+}
+
+/* An UNMAP ends after the request that runs. */
+ATF_TC_WITHOUT_HEAD(reset_unmap);
+ATF_TC_BODY(reset_unmap, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	t = new_unmap();
+	for (i = 0; i < nitems(resets); i++) {
+		put_unmap(t, 0, 0, 20000);
+		ring(t, 1);
+		do_blk(BLK_DELETE, 0, 8192);
+		check_blk(0, BLK_DELETE, 8192, 8192);
+		(void)blk_count();
+		start_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(1, t_rd(t, 0x34));
+		blk_done(0, 0, 0);
+		ATF_CHECK_EQ(0, blk_count());
+		end_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+		ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	}
+
+	/* The same for a slot that is cleared.  The next UNMAP is complete. */
+	t_wr(t, 0x64, 0xffffffff);
+	put_unmap(t, 0, 0, 20000);
+	ring(t, 1);
+	do_blk(BLK_DELETE, 0, 8192);
+	(void)blk_count();
+	clear_slots(t, 1);
+	check_unanswered(t, 0);
+	blk_done(0, 0, 0);
+	check_cleared(t, 0);
+	ATF_CHECK_EQ(0, blk_count());
+	ring(t, 1);
+	do_blk(BLK_DELETE, 0, 8192);
+	do_blk(BLK_DELETE, 8192, 8192);
+	do_blk(BLK_DELETE, 16384, 3616);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+/* UFS 2.2 section 7.4.4: a reset starts an LU that was stopped. */
+ATF_TC_WITHOUT_HEAD(reset_stopped_lu);
+ATF_TC_BODY(reset_stopped_lu, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	for (i = 0; i < nitems(resets); i++) {
+		ATF_REQUIRE_EQ(0, ssu(t, 0, 0));
+		ATF_REQUIRE_EQ(0, ssu(t, 1, 0));
+		ATF_REQUIRE_EQ(NOT_STARTED, read_1(t, 1));
+		start_device_reset(t, resets[i]);
+		end_device_reset(t, resets[i]);
+		ATF_CHECK_EQ(UA_RESET, read_1(t, 0));
+		ATF_CHECK_EQ(0, read_1(t, 0));
+		ATF_CHECK_EQ(UA_RESET, read_1(t, 1));
+		ATF_CHECK_EQ(0, read_1(t, 1));
+	}
 }
 
 ATF_TP_ADD_TCS(tp)
@@ -9428,6 +11415,48 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, end_while_aborting);
 	ATF_TP_ADD_TC(tp, tm_hce_reset);
 	ATF_TP_ADD_TC(tp, tm_bus_error);
+
+	ATF_TP_ADD_TC(tp, utrlclr_after_abort);
+	ATF_TP_ADD_TC(tp, utrlclr_queued);
+	ATF_TP_ADD_TC(tp, utrlclr_running);
+	ATF_TP_ADD_TC(tp, utrlclr_ignored);
+	ATF_TP_ADD_TC(tp, utrlclr_aggregation);
+	ATF_TP_ADD_TC(tp, utrlclr_split);
+	ATF_TP_ADD_TC(tp, utrlclr_while_ending);
+	ATF_TP_ADD_TC(tp, utrlclr_slot_reused);
+	ATF_TP_ADD_TC(tp, utrlclr_not_queued);
+	ATF_TP_ADD_TC(tp, utmrlclr);
+	ATF_TP_ADD_TC(tp, utrlrsr_stop);
+	ATF_TP_ADD_TC(tp, utrlrsr_stop_idle);
+	ATF_TP_ADD_TC(tp, utmrlrsr_stop);
+	ATF_TP_ADD_TC(tp, ready_full_lists);
+	ATF_TP_ADD_TC(tp, hce_idle);
+	ATF_TP_ADD_TC(tp, hce_busy);
+	ATF_TP_ADD_TC(tp, hce_busy_lus);
+	ATF_TP_ADD_TC(tp, hce_split);
+	ATF_TP_ADD_TC(tp, hce_after_bus_error);
+	ATF_TP_ADD_TC(tp, hce_interrupts);
+	ATF_TP_ADD_TC(tp, hce_while_ending);
+	ATF_TP_ADD_TC(tp, hce_during_query);
+	ATF_TP_ADD_TC(tp, hce_late_command);
+	ATF_TP_ADD_TC(tp, hce_twice);
+	ATF_TP_ADD_TC(tp, reset_attributes);
+	ATF_TP_ADD_TC(tp, tm_pending_reset);
+	ATF_TP_ADD_TC(tp, hce_old_abort);
+	ATF_TP_ADD_TC(tp, dme_reset);
+	ATF_TP_ADD_TC(tp, endpoint_reset);
+	ATF_TP_ADD_TC(tp, uic_reset_registers);
+	ATF_TP_ADD_TC(tp, uic_reset_no_link);
+	ATF_TP_ADD_TC(tp, uic_reset_lists);
+	ATF_TP_ADD_TC(tp, uic_reset_threads);
+	ATF_TP_ADD_TC(tp, hce_during_uic_reset);
+	ATF_TP_ADD_TC(tp, hce_finished_late);
+	ATF_TP_ADD_TC(tp, reset_power_mode);
+	ATF_TP_ADD_TC(tp, reset_power_change);
+	ATF_TP_ADD_TC(tp, utrlclr_power_change);
+	ATF_TP_ADD_TC(tp, reset_format);
+	ATF_TP_ADD_TC(tp, reset_unmap);
+	ATF_TP_ADD_TC(tp, reset_stopped_lu);
 
 	return (atf_no_error());
 }
