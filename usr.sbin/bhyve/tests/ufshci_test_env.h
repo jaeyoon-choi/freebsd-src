@@ -92,9 +92,16 @@ void	t_on_map(void (*func)(void *), void *arg);
 int	tm_service(struct tctx *, int slot);	/* -1 before the answer */
 int	t_irqs(struct tctx *);		/* interrupts since the last call */
 bool	t_lintr(struct tctx *);	/* INTx level */
+enum blk_op { BLK_READ, BLK_WRITE, BLK_FLUSH, BLK_DELETE };
 int	blk_npending(void);		/* requests that block_if has */
+int	blk_count(void);		/* requests since the last call */
 struct blockif_req *blk_req(int i);
+enum blk_op blk_op(int i);
+int	blk_lun(int i);			/* LU whose disk has the request */
 void	blk_done(int i, int err, ssize_t resid);	/* runs the callback */
+void	blk_fail(int err);			/* refuses the next request */
+/* Requests succeed from now on before block_if returns to the model. */
+void	blk_sync(bool);
 void	timer_fire(void);		/* runs the armed mevent timer */
 int	timer_msecs(void);		/* 0 when no timer is armed */
 /* An expiry that was due before the timer was stopped or started again */

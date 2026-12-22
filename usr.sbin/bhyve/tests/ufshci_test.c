@@ -17,6 +17,7 @@
 #include <sys/endian.h>
 
 #include <atf-c.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <pthread_np.h>
@@ -3429,20 +3430,18 @@ ATF_TC_BODY(ia_no_timer, tc)
 
 #define	T_FILL		0xee	/* in the data buffer before a command */
 
-/* Runs one command in slot 5 and checks what every response has in common. */
+/* Checks that a command has ended and what every response has in common. */
 static const struct ufshci_cmd_response_upiu *
-scsi(struct tctx *t, uint8_t lun, const uint8_t cdb[16], int dir, uint32_t edtl)
+scsi_response(struct tctx *t, int slot, uint8_t lun)
 {
 	const struct ufshci_cmd_response_upiu *resp;
 	size_t i;
 
-	t_cdb(t, 5, lun, cdb, dir, T_DATA, edtl);
-	t_ring(t, 1u << 5);
-	check_completed(t, 5, 0);
-	resp = (const void *)t_resp(t, 5);
+	check_completed(t, slot, 0);
+	resp = (const void *)t_resp(t, slot);
 	ATF_CHECK_EQ(0x21, resp->header.trans_type);
 	ATF_CHECK_EQ(lun, resp->header.lun);
-	ATF_CHECK_EQ(5, resp->header.task_tag);
+	ATF_CHECK_EQ(slot, resp->header.task_tag);
 	ATF_CHECK_EQ(0, resp->header.cmd_set_type);
 	ATF_CHECK_EQ(0, resp->header.response);
 	ATF_CHECK_EQ(0, resp->header.device_infomation);
@@ -3463,6 +3462,20 @@ scsi(struct tctx *t, uint8_t lun, const uint8_t cdb[16], int dir, uint32_t edtl)
 		ATF_CHECK_EQ(10, resp->sense_data[7]);
 	}
 	return (resp);
+}
+
+/* Runs one command in slot 5.  Its requests to block_if succeed. */
+static const struct ufshci_cmd_response_upiu *
+scsi(struct tctx *t, uint8_t lun, const uint8_t cdb[16], int dir, uint32_t edtl)
+{
+	int n;
+
+	t_cdb(t, 5, lun, cdb, dir, T_DATA, edtl);
+	n = blk_npending();
+	t_ring(t, 1u << 5);
+	while (blk_npending() > n)
+		blk_done(n, 0, 0);
+	return (scsi_response(t, 5, lun));
 }
 
 /* key/asc/ascq as one number: 5/25/00 is 0x52500 */
@@ -4317,11 +4330,11 @@ ATF_TC_BODY(unit_attention, tc)
 ATF_TC_WITHOUT_HEAD(sense_codes);
 ATF_TC_BODY(sense_codes, tc)
 {
-	/* READ, WRITE and the other commands that are not implemented yet */
-	static const uint8_t later[] = {
-		0x08, 0x0a, 0x28, 0x2a, 0x88, 0x8a, 0x35, 0x91, 0x42, 0x2f,
-		0x34, 0x1b
-	};
+	/*
+	 * PRE-FETCH(16), SYNCHRONIZE CACHE(16) and READ BUFFER are optional.
+	 * START STOP UNIT is not implemented yet.
+	 */
+	static const uint8_t absent[] = { 0x90, 0x91, 0x3c, 0x1b };
 	struct tctx *t;
 	size_t i;
 
@@ -4332,9 +4345,9 @@ ATF_TC_BODY(sense_codes, tc)
 	ATF_CHECK_EQ(0x52000, scsi_code(t, 0, CDB(0xff), T_NONE, 0));
 	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x5a, 0, 0x3e, 0, 0, 0, 0, 0,
 	    255), T_IN, 255));
-	for (i = 0; i < nitems(later); i++)
-		ATF_CHECK_EQ_MSG(0x52000, scsi_code(t, 0, CDB(later[i]),
-		    T_NONE, 0), "opcode %02x", later[i]);
+	for (i = 0; i < nitems(absent); i++)
+		ATF_CHECK_EQ_MSG(0x52000, scsi_code(t, 0, CDB(absent[i]),
+		    T_NONE, 0), "opcode %02x", absent[i]);
 }
 
 /* SPC: how a device answers for an LU that it does not have */
@@ -4381,9 +4394,10 @@ ATF_TC_BODY(wlun_filter, tc)
 	};
 	static const struct {
 		uint8_t	lun;
-		uint8_t	listed;		/* besides 00h, 03h and 12h */
+		uint8_t	listed[3];	/* besides 00h, 03h and 12h */
 	} wluns[] = {
-		{ 0x81, 0xa0 }, { 0xb0, 0 }, { 0xc4, 0 }, { 0xd0, 0x04 }
+		{ 0x81, { 0xa0 } }, { 0xb0, { 0x08, 0x28, 0x88 } },
+		{ 0xc4, { 0 } }, { 0xd0, { 0x04 } }
 	};
 	struct tctx *t;
 	size_t i, j;
@@ -4404,11 +4418,36 @@ ATF_TC_BODY(wlun_filter, tc)
 		for (j = 0; j < nitems(opcodes); j++) {
 			op = opcodes[j];
 			listed = op == 0x00 || op == 0x03 || op == 0x12 ||
-			    (wluns[i].listed != 0 && op == wluns[i].listed);
+			    op == wluns[i].listed[0] ||
+			    op == wluns[i].listed[1] ||
+			    op == wluns[i].listed[2];
 			ATF_CHECK_EQ_MSG(!listed, scsi_code(t, wluns[i].lun,
 			    CDB(op), T_NONE, 0) == 0x52000,
 			    "lun %02x, opcode %02x", wluns[i].lun, op);
 		}
+	}
+}
+
+/* 10.8.5: no LU is mapped to the Boot well-known LU, so it is not ready. */
+ATF_TC_WITHOUT_HEAD(boot_wlun_read);
+ATF_TC_BODY(boot_wlun_read, tc)
+{
+	static const uint8_t reads[][16] = {
+		{ 0x08, 0, 0, 0, 1 },
+		{ 0x28, 0, 0, 0, 0, 0, 0, 0, 1 },
+		{ 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+	};
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(reads); i++) {
+		t = new_running("/a.img");
+		ATF_CHECK_EQ(0x62900, scsi_code(t, 0xb0, reads[i], T_IN,
+		    4096));
+		ATF_CHECK_EQ(0x20403, scsi_code(t, 0xb0, reads[i], T_IN,
+		    4096));
+		check_residual(t, RESP_U, 4096);
+		ATF_CHECK_EQ(0x20403, test_unit_ready(t, 0xb0));
 	}
 }
 
@@ -4509,45 +4548,482 @@ ATF_TC_BODY(write_buffer, tc)
 }
 
 /*
- * 11.3.18 and 12.2.3.4.  Nothing writes the zeros yet, so a valid command
- * ends with 3/31/01 (FORMAT COMMAND FAILED).
+ * FORMAT UNIT, 11.3.18 and 12.2.3.4.  Most of these disks are small, because a
+ * format writes every block.
  */
+
+#define	FORMAT_BLOCKS	BLOCKIF_IOV_MAX		/* in one request at most */
+
+/* Changes SWP of an LU whose other mode pages have the default values. */
+static void
+set_swp(struct tctx *t, uint8_t lun, bool swp)
+{
+	uint8_t list[MODE_LEN];
+
+	memcpy(list, mode_sense(t, 2), sizeof(list));
+	list[MODE_CONTROL + 4] = swp ? 0x08 : 0;
+	ATF_CHECK_EQ(0, scsi_out(t, lun, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0,
+	    MODE_LEN), list, MODE_LEN));
+}
+
+static void
+put_format(struct tctx *t, int slot, uint8_t lun)
+{
+
+	t_cdb(t, slot, lun, CDB(0x04), T_NONE, 0, 0);
+}
+
+/* Puts a READ(10) of one block into slot, with an LBA below 65536. */
+static void
+put_read_1(struct tctx *t, int slot, uint8_t lun, uint16_t lba)
+{
+
+	t_cdb(t, slot, lun, CDB(0x28, 0, 0, 0, lba >> 8, lba & 0xff, 0, 0, 1),
+	    T_IN, T_DATA + slot * UFS_BLOCK_SIZE, UFS_BLOCK_SIZE);
+}
+
+static void
+put_ordered(struct tctx *t, int slot)
+{
+	struct ufshci_upiu_header *req;
+
+	req = t_mem(t, (uint64_t)t_utrd(t, slot)->
+	    utp_command_descriptor_base_address);
+	req->task_attribute = 1;
+}
+
+/* Checks that a command to lun has ended, and returns its sense code. */
+static uint32_t
+code_of(struct tctx *t, int slot, uint8_t lun)
+{
+
+	return (sense_code(scsi_response(t, slot, lun)->sense_data));
+}
+
+/* Checks that request i writes zeros to a range of blocks of an LU. */
+static void
+check_zeros(int i, int lun, uint64_t lba, uint64_t blocks)
+{
+	static const uint8_t zeros[UFS_BLOCK_SIZE];
+	const struct blockif_req *breq;
+	int n;
+
+	ATF_REQUIRE_MSG(i < blk_npending(), "no request %d", i);
+	breq = blk_req(i);
+	ATF_CHECK_EQ(BLK_WRITE, blk_op(i));
+	ATF_CHECK_EQ(lun, blk_lun(i));
+	ATF_CHECK_EQ_MSG(lba * UFS_BLOCK_SIZE, (uint64_t)breq->br_offset,
+	    "LU %d, block %ju: offset %jd", lun, (uintmax_t)lba,
+	    (intmax_t)breq->br_offset);
+	ATF_CHECK_EQ_MSG(blocks * UFS_BLOCK_SIZE, (uint64_t)breq->br_resid,
+	    "LU %d, block %ju: length %zd", lun, (uintmax_t)lba,
+	    breq->br_resid);
+	for (n = 0; n < breq->br_iovcnt; n++) {
+		ATF_REQUIRE(breq->br_iov[n].iov_len <= sizeof(zeros));
+		ATF_CHECK_EQ(0, memcmp(zeros, breq->br_iov[n].iov_base,
+		    breq->br_iov[n].iov_len));
+	}
+}
+
+/*
+ * Runs a format, which has to be the only command with a request, from block
+ * lba of an LU to its end and through the flush after that.
+ */
+static void
+do_format(struct tctx *t, int slot, int lun, uint64_t lba, uint64_t blocks)
+{
+	uint64_t n;
+
+	for (; lba < blocks; lba += n) {
+		n = MIN(blocks - lba, FORMAT_BLOCKS);
+		ATF_CHECK_EQ(1, blk_npending());
+		check_zeros(0, lun, lba, n);
+		blk_done(0, 0, 0);
+	}
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(BLK_FLUSH, blk_op(0));
+	ATF_CHECK_EQ(lun, blk_lun(0));
+	check_unanswered(t, slot);
+	blk_done(0, 0, 0);
+}
+
+/* The CDB, the unit attention and the write protection */
 ATF_TC_WITHOUT_HEAD(format_unit);
 ATF_TC_BODY(format_unit, tc)
 {
-	uint8_t list[MODE_LEN];
 	struct tctx *t;
 
 	t = new_running("/a.img,lun.1.path=/b.img");
 	ATF_CHECK_EQ(0x62900, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
 	ATF_CHECK_EQ(0x62900, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
-	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
-	ATF_CHECK_EQ(0x33101, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
-	/* CMPLST and LONGLIST are ignored. */
-	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04, 0x28), T_NONE, 0));
 	/* FMTPINFO, FMTDATA, DEFECT LIST FORMAT and the vendor byte */
 	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x40), T_NONE, 0));
 	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x80), T_NONE, 0));
 	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x10), T_OUT, 4));
 	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x04, 0x04), T_NONE, 0));
 	ATF_CHECK_EQ(0x52400, scsi_code(t, 0xd0, CDB(0x04, 0, 1), T_NONE, 0));
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(129, blk_count());
+	ATF_CHECK_EQ(0, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(2 * 129, blk_count());
+	/* CMPLST and LONGLIST are ignored. */
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x04, 0x28), T_NONE, 0));
+	ATF_CHECK_EQ(129, blk_count());
 
 	/* SWP protects LU 1, and by that the whole device. */
-	memcpy(list, mode_sense(t, 0), sizeof(list));
-	list[MODE_CONTROL + 4] = 0x08;
 	(void)test_unit_ready(t, 1);
-	ATF_CHECK_EQ(0, scsi_out(t, 1, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0,
-	    MODE_LEN), list, MODE_LEN));
+	set_swp(t, 1, true);
+	ATF_CHECK_EQ(1, blk_count());		/* the flush for SWP */
 	ATF_CHECK_EQ(0x72700, scsi_code(t, 1, CDB(0x04), T_NONE, 0));
 	ATF_CHECK_EQ(0x72700, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
-	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(129, blk_count());
+	set_swp(t, 1, false);
+	set_swp(t, 0, true);
+	(void)blk_count();
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0, blk_count());
 
 	/* So does a read-only backend. */
 	t = new_ready("/a.img,lun.6.path=/b.img,lun.6.ro=true");
 	ATF_CHECK_EQ(0x72700, scsi_code(t, 6, CDB(0x04), T_NONE, 0));
 	ATF_CHECK_EQ(0x72700, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
-	ATF_CHECK_EQ(0x33101, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(129, blk_count());
+}
+
+/* Every block of an LU is written once, also when the LU can unmap. */
+ATF_TC_WITHOUT_HEAD(format_lu);
+ATF_TC_BODY(format_lu, tc)
+{
+	static uint8_t data[UFS_BLOCK_SIZE];
+	struct t_disk disks[] = {
+		{ .path = "/a.img", .size = 1 * UFS_BLOCK_SIZE,
+		    .sectsz = 512, .candelete = true },
+		{ .path = "/b.img", .size = 128 * UFS_BLOCK_SIZE,
+		    .sectsz = 4096, .candelete = true },
+		{ .path = "/c.img", .size = 129 * UFS_BLOCK_SIZE,
+		    .sectsz = 512 },
+		/* The LU does not have the last sector. */
+		{ .path = "/d.img", .size = 300 * UFS_BLOCK_SIZE + 512,
+		    .sectsz = 512, .candelete = true },
+	};
+	struct tctx *t;
+	int lun;
+
+	for (lun = 0; lun < (int)nitems(disks); lun++)
+		t_disk(&disks[lun]);
+	t = new_ready("/a.img,lun.1.path=/b.img,lun.2.path=/c.img,"
+	    "lun.3.path=/d.img");
+	memset(data, 0xff, sizeof(data));
+	for (lun = 0; lun < (int)nitems(disks); lun++) {
+		/* A WRITE BUFFER leaves data in the bounce buffer of slot 5. */
+		ATF_CHECK_EQ(0, scsi_out(t, lun, CDB(0x3b, 2, 0, 0, 0, 0, 0,
+		    0x10, 0), data, sizeof(data)));
+		put_format(t, 5, lun);
+		t_ring(t, 1u << 5);
+		do_format(t, 5, lun, 0, disks[lun].size / UFS_BLOCK_SIZE);
+		ATF_CHECK_EQ(0, code_of(t, 5, lun));
+		ATF_CHECK_EQ(0, blk_npending());
+	}
+}
+
+/* The largest size of a file.  The test skips most of it. */
+ATF_TC_WITHOUT_HEAD(format_large);
+ATF_TC_BODY(format_large, tc)
+{
+	struct t_disk disk = { .path = "/a.img",
+	    .size = rounddown2(OFF_MAX, UFS_BLOCK_SIZE), .sectsz = 512 };
+	const uint64_t blocks = disk.size / UFS_BLOCK_SIZE;
+	struct ufs_task *task;
+	struct tctx *t;
+
+	t_disk(&disk);
+	t = new_ready("/a.img");
+	put_format(t, 0, 0);
+	t_ring(t, 1);
+	check_zeros(0, 0, 0, FORMAT_BLOCKS);
+	task = blk_req(0)->br_param;
+	task->done = (blocks - 3 - 2 * FORMAT_BLOCKS) * UFS_BLOCK_SIZE;
+	blk_done(0, 0, 0);
+	do_format(t, 0, 0, blocks - 3 - FORMAT_BLOCKS, blocks);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0));
+}
+
+/* A command to the Device LU formats all LUs that are enabled. */
+ATF_TC_WITHOUT_HEAD(format_device);
+ATF_TC_BODY(format_device, tc)
+{
+	struct t_disk disks[] = {
+		{ .path = "/a.img", .size = 200 * UFS_BLOCK_SIZE,
+		    .sectsz = 512 },
+		{ .path = "/b.img", .size = 3 * UFS_BLOCK_SIZE,
+		    .sectsz = 4096, .candelete = true },
+		{ .path = "/c.img", .size = 150 * UFS_BLOCK_SIZE,
+		    .sectsz = 512 },
+	};
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(disks); i++)
+		t_disk(&disks[i]);
+	t = new_ready("/a.img,lun.4.path=/b.img,lun.7.path=/c.img");
+	put_format(t, 0, 0xd0);
+	t_ring(t, 1);
+	do_format(t, 0, 0, 0, 200);
+	do_format(t, 0, 4, 0, 3);
+	do_format(t, 0, 7, 0, 150);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
 	ATF_CHECK_EQ(0, blk_npending());
+
+	/* The callback can run before block_if returns to the model. */
+	blk_sync(true);
+	(void)blk_count();
+	ATF_CHECK_EQ(0, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(3 + 2 + 3, blk_count());
+}
+
+/* SWP counts when a format starts, not when it arrives or while it runs. */
+ATF_TC_WITHOUT_HEAD(format_swp);
+ATF_TC_BODY(format_swp, tc)
+{
+	struct t_disk disks[] = {
+		{ .path = "/a.img", .size = 200 * UFS_BLOCK_SIZE,
+		    .sectsz = 512 },
+		{ .path = "/b.img", .size = 10 * UFS_BLOCK_SIZE,
+		    .sectsz = 512 },
+	};
+	struct tctx *t;
+
+	t_disk(&disks[0]);
+	t_disk(&disks[1]);
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	put_format(t, 0, 0xd0);
+	put_format(t, 1, 0xd0);
+	put_ordered(t, 1);
+	t_ring(t, 0x3);
+	ATF_CHECK_EQ(1, blk_npending());
+	set_swp(t, 0, true);
+	set_swp(t, 1, true);
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 1, CDB(0x2a, 0, 0, 0, 0, 0, 0, 0,
+	    1), T_OUT, UFS_BLOCK_SIZE));
+	do_format(t, 0, 0, 0, 200);
+	check_unanswered(t, 1);
+	do_format(t, 0, 1, 0, 10);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	ATF_CHECK_EQ(0x72700, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* The other way around: SWP is set only while the second one waits. */
+	set_swp(t, 0, false);
+	set_swp(t, 1, false);
+	put_format(t, 0, 0xd0);
+	put_format(t, 1, 0xd0);
+	put_ordered(t, 1);
+	t_ring(t, 1);
+	set_swp(t, 1, true);
+	t_ring(t, 1u << 1);
+	set_swp(t, 1, false);
+	do_format(t, 0, 0, 0, 200);
+	do_format(t, 0, 1, 0, 10);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	do_format(t, 1, 0, 0, 200);
+	do_format(t, 1, 1, 0, 10);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+}
+
+/* An error ends the command, and no block is written after it. */
+ATF_TC_WITHOUT_HEAD(format_error);
+ATF_TC_BODY(format_error, tc)
+{
+	/* A format has 3 writes and a flush for LU 0, and the same for LU 1. */
+	static const struct {
+		int	nth;		/* of these requests fails */
+		int	error;
+		ssize_t	resid;
+	} errors[] = {
+		{ 0, EIO, 128 * UFS_BLOCK_SIZE },
+		{ 1, ENOSPC, 128 * UFS_BLOCK_SIZE },
+		{ 1, 0, 512 },			/* only a part is written */
+		{ 2, EIO, 44 * UFS_BLOCK_SIZE },
+		{ 3, EIO, 0 },
+		{ 4, EIO, 128 * UFS_BLOCK_SIZE },
+		{ 7, EIO, 0 },
+	};
+	struct t_disk disks[] = {
+		{ .path = "/a.img", .size = 300 * UFS_BLOCK_SIZE,
+		    .sectsz = 512 },
+		{ .path = "/b.img", .size = 290 * UFS_BLOCK_SIZE,
+		    .sectsz = 512 },
+	};
+	struct tctx *t;
+	size_t i;
+	int n, nth;
+
+	t_disk(&disks[0]);
+	t_disk(&disks[1]);
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	for (i = 0; i < nitems(errors); i++) {
+		put_format(t, 0, 0xd0);
+		t_ring(t, 1);
+		for (n = 0; n < errors[i].nth; n++)
+			blk_done(0, 0, 0);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		ATF_CHECK_EQ(n < 4 ? 0 : 1, blk_lun(0));
+		blk_done(0, errors[i].error, errors[i].resid);
+		ATF_CHECK_EQ_MSG(0x30c00, code_of(t, 0, 0xd0), "case %zu", i);
+		ATF_CHECK_EQ(0, blk_npending());
+		ATF_CHECK_EQ(errors[i].nth + 1, blk_count());
+	}
+
+	/* block_if does not take a request. */
+	for (nth = 0; nth < 8; nth++) {
+		put_format(t, 0, 0xd0);
+		for (n = 0; n <= nth; n++) {
+			if (n == nth)
+				blk_fail(E2BIG);
+			if (n == 0)
+				t_ring(t, 1);
+			else
+				blk_done(0, 0, 0);
+		}
+		ATF_CHECK_EQ_MSG(0x30c00, code_of(t, 0, 0xd0), "nth %d", nth);
+		ATF_CHECK_EQ(0, blk_npending());
+		ATF_CHECK_EQ(nth, blk_count());
+	}
+
+	/* Another command in the slot does not go on with the format. */
+	put_format(t, 0, 0xd0);
+	blk_fail(E2BIG);
+	t_ring(t, 1);
+	ATF_CHECK_EQ(0x30c00, code_of(t, 0, 0xd0));
+	put_read_1(t, 0, 1, 7);
+	t_ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(1, blk_lun(0));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 1));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* The next format starts from the beginning. */
+	put_format(t, 0, 0xd0);
+	t_ring(t, 1);
+	do_format(t, 0, 0, 0, 300);
+	do_format(t, 0, 1, 0, 290);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+}
+
+/* A format in the queue of the LU that it formats */
+ATF_TC_WITHOUT_HEAD(format_queue);
+ATF_TC_BODY(format_queue, tc)
+{
+	struct t_disk disk = { .path = "/a.img", .size = 400 * UFS_BLOCK_SIZE,
+	    .sectsz = 512 };
+	struct tctx *t;
+	int i;
+
+	t_disk(&disk);
+	t = new_ready("/a.img");
+	put_format(t, 0, 0);
+	put_read_1(t, 1, 0, 128);
+	put_read_1(t, 2, 0, 300);
+	t_ring(t, 0x7);
+	/* Only the read that starts where the first request ends waits. */
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_zeros(0, 0, 0, 128);
+	ATF_CHECK_EQ(300 * UFS_BLOCK_SIZE, blk_req(1)->br_offset);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 2, 0));
+	/* It does not wait for the rest of the format. */
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_zeros(0, 0, 128, 128);
+	ATF_CHECK_EQ(BLK_READ, blk_op(1));
+	ATF_CHECK_EQ(128 * UFS_BLOCK_SIZE, blk_req(1)->br_offset);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0));
+	ATF_CHECK_EQ(0xff, write_attr(t, 0x0c, 4));
+	do_format(t, 0, 0, 128, 400);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0));
+	ATF_CHECK_EQ(0, write_attr(t, 0x0c, 4));
+
+	/* It keeps one of the 8 places until it ends. */
+	put_format(t, 0, 0);
+	for (i = 1; i < 9; i++)
+		put_read_1(t, i, 0, i * 20);
+	t_ring(t, 0x1ff);
+	ATF_REQUIRE_EQ(8, blk_npending());
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(8, blk_npending());
+	check_zeros(7, 0, 128, 128);
+	check_unanswered(t, 8);
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(8, blk_npending());
+	ATF_CHECK_EQ(160 * UFS_BLOCK_SIZE, blk_req(7)->br_offset);
+	blk_done(7, 0, 0);
+	for (i = 2; i < 8; i++)
+		blk_done(0, 0, 0);
+	for (i = 1; i < 9; i++)
+		ATF_CHECK_EQ(0, code_of(t, i, 0));
+	do_format(t, 0, 0, 128, 400);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0));
+}
+
+ATF_TC_WITHOUT_HEAD(format_ordered);
+ATF_TC_BODY(format_ordered, tc)
+{
+	struct t_disk disk = { .path = "/a.img", .size = 400 * UFS_BLOCK_SIZE,
+	    .sectsz = 512 };
+	struct tctx *t;
+
+	t_disk(&disk);
+	t = new_ready("/a.img");
+	put_read_1(t, 0, 0, 100);
+	put_format(t, 1, 0);
+	put_ordered(t, 1);
+	t_cdb(t, 2, 0, CDB(0x00), T_NONE, 0, 0);
+	t_ring(t, 0x7);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(BLK_READ, blk_op(0));
+	blk_done(0, 0, 0);
+	check_unanswered(t, 2);
+	do_format(t, 1, 0, 0, 400);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0));
+	ATF_CHECK_EQ(0, code_of(t, 2, 0));
+}
+
+/* A format in the queue of the Device LU */
+ATF_TC_WITHOUT_HEAD(format_device_queue);
+ATF_TC_BODY(format_device_queue, tc)
+{
+	struct t_disk disk = { .path = "/a.img", .size = 400 * UFS_BLOCK_SIZE,
+	    .sectsz = 512 };
+	struct tctx *t;
+
+	t_disk(&disk);
+	t = new_ready("/a.img");
+	put_format(t, 0, 0xd0);
+	t_ring(t, 1);
+	check_zeros(0, 0, 0, 128);
+	ATF_CHECK_EQ(0xff, write_attr(t, 0x0c, 4));
+	/* The format is not in the queue of LU 0, which holds nothing back. */
+	put_read_1(t, 1, 0, 128);
+	t_ring(t, 1u << 1);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	ATF_CHECK_EQ(128 * UFS_BLOCK_SIZE, blk_req(1)->br_offset);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0));
+	/* Its blocks are not those of the Device LU. */
+	put_read_1(t, 1, 0xd0, 128);
+	t_ring(t, 1u << 1);
+	ATF_CHECK_EQ(0x52000, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0xd0));
+	do_format(t, 0, 0, 0, 400);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	ATF_CHECK_EQ(0, write_attr(t, 0x0c, 4));
 }
 
 /* A command whose data buffer is bad has no response UPIU. */
@@ -4729,6 +5205,1956 @@ ATF_TC_BODY(desc_two_lus, tc)
 	ATF_CHECK_EQ(units * unit_size, capacity);
 }
 
+/*
+ * Reads, writes and the queues of the LUs.  Every slot has its own buffer of
+ * 16 blocks.
+ */
+
+#define	BLOCK		UFS_BLOCK_SIZE
+#define	DATA(slot)	(T_DATA + (slot) * 16 * BLOCK)
+#define	CDB10(op, flags, lba, blocks)					\
+	CDB(op, flags, (uint8_t)((lba) >> 24), (uint8_t)((lba) >> 16),	\
+	    (uint8_t)((lba) >> 8), (uint8_t)(lba), 0,			\
+	    (uint8_t)((blocks) >> 8), (uint8_t)(blocks))
+#define	WCE		0x04	/* of the caching page */
+#define	RCD		0x01	/* of the caching page */
+#define	SWP		0x08	/* of the control page */
+#define	FUA		0x08	/* of a CDB */
+
+enum { SIMPLE, ORDERED, HEAD };	/* table 10-7 */
+
+/* Puts a command into slot without starting it. */
+static void
+put10(struct tctx *t, int slot, uint8_t lun, uint8_t op, uint32_t lba,
+    uint16_t blocks)
+{
+	int dir;
+
+	dir = op == 0x28 ? T_IN : op == 0x2a ? T_OUT : T_NONE;
+	t_cdb(t, slot, lun, CDB10(op, 0, lba, blocks), dir, DATA(slot),
+	    dir == T_NONE ? 0 : blocks * BLOCK);
+}
+
+static void
+put_read(struct tctx *t, int slot, uint32_t lba, uint16_t blocks)
+{
+
+	put10(t, slot, 0, 0x28, lba, blocks);
+}
+
+static void
+put_write(struct tctx *t, int slot, uint32_t lba, uint16_t blocks)
+{
+
+	put10(t, slot, 0, 0x2a, lba, blocks);
+}
+
+/* A command that needs no block_if request */
+static void
+put_test_unit_ready(struct tctx *t, int slot)
+{
+
+	t_cdb(t, slot, 0, CDB(0x00), T_NONE, 0, 0);
+}
+
+/* Rings slots, and clears the last response of those that did not run. */
+static void
+ring(struct tctx *t, uint32_t slots)
+{
+	uint32_t idle;
+	int i;
+
+	idle = slots & ~t_rd(t, 0x58);
+	for (i = 0; i < 32; i++) {
+		if ((idle & (1u << i)) == 0)
+			continue;
+		t_utrd(t, i)->overall_command_status = 0x0f;
+		memset(t_resp(t, i), 0,
+		    sizeof(struct ufshci_cmd_response_upiu));
+	}
+	t_ring(t, slots);
+}
+
+static void
+set_attr(struct tctx *t, int slot, int attr)
+{
+	struct ufshci_upiu_header *req;
+
+	req = t_mem(t, (uint64_t)t_utrd(t, slot)->
+	    utp_command_descriptor_base_address);
+	req->task_attribute = attr;
+}
+
+/* Checks that a command has ended.  Returns its sense code, 0 for GOOD. */
+static uint32_t
+ended(struct tctx *t, int slot)
+{
+
+	return (sense_code(scsi_response(t, slot, 0)->sense_data));
+}
+
+static void
+check_residual_of(struct tctx *t, int slot, uint8_t flags, uint32_t count)
+{
+	const struct ufshci_cmd_response_upiu *resp;
+
+	resp = (const void *)t_resp(t, slot);
+	ATF_CHECK_EQ(flags, resp->header.flags);
+	ATF_CHECK_EQ(count, be32toh(resp->residual_transfer_count));
+}
+
+/* Checks request i of block_if.  A flush has neither an LBA nor a length. */
+static void
+check_blk(int i, enum blk_op op, uint64_t lba, size_t blocks)
+{
+
+	ATF_REQUIRE_MSG(i < blk_npending(), "no request %d", i);
+	ATF_CHECK_EQ_MSG(op, blk_op(i), "request %d: op %d", i, blk_op(i));
+	ATF_CHECK_EQ_MSG((off_t)(lba * BLOCK), blk_req(i)->br_offset,
+	    "request %d: offset %jd", i, (intmax_t)blk_req(i)->br_offset);
+	ATF_CHECK_EQ_MSG((ssize_t)(blocks * BLOCK), blk_req(i)->br_resid,
+	    "request %d: length %zd", i, blk_req(i)->br_resid);
+}
+
+/* Checks that request i is the only one and completes it. */
+static void
+do_blk(enum blk_op op, uint64_t lba, size_t blocks)
+{
+
+	ATF_CHECK_EQ(1, blk_npending());
+	check_blk(0, op, lba, blocks);
+	blk_done(0, 0, 0);
+}
+
+static void
+do_flush(void)
+{
+
+	do_blk(BLK_FLUSH, 0, 0);
+}
+
+/* Moves the data of request i between its buffers and data, as a disk does. */
+static void
+disk_copy(int i, uint8_t *data)
+{
+	const struct blockif_req *breq = blk_req(i);
+	int n;
+
+	for (n = 0; n < breq->br_iovcnt; n++) {
+		if (blk_op(i) == BLK_READ)
+			memcpy(breq->br_iov[n].iov_base, data,
+			    breq->br_iov[n].iov_len);
+		else
+			memcpy(data, breq->br_iov[n].iov_base,
+			    breq->br_iov[n].iov_len);
+		data += breq->br_iov[n].iov_len;
+	}
+}
+
+static void
+fill_pattern(uint8_t *buf, size_t len, uint32_t seed)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		buf[i] = (i + seed) * 167 >> 3;
+}
+
+/* Changes WCE and SWP of LU 0. */
+static uint32_t
+set_mode(struct tctx *t, uint8_t wce, uint8_t swp)
+{
+	uint8_t list[MODE_LEN];
+
+	memcpy(list, mode_sense(t, 0), sizeof(list));
+	list[MODE_CACHE + 2] = wce;
+	list[MODE_CONTROL + 4] = swp;
+	return (scsi_out(t, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0, MODE_LEN),
+	    list, MODE_LEN));
+}
+
+ATF_TC_WITHOUT_HEAD(read_basic);
+ATF_TC_BODY(read_basic, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	check_blk(0, BLK_READ, 100, 1);
+	ATF_CHECK_EQ(409600, blk_req(0)->br_offset);
+	/* The data goes straight into the guest's buffer. */
+	ATF_CHECK_EQ(1, blk_req(0)->br_iovcnt);
+	ATF_CHECK_EQ(t_mem(t, DATA(0)), blk_req(0)->br_iov[0].iov_base);
+	ATF_CHECK_EQ(1u << 0, t_rd(t, 0x58));
+	check_unanswered(t, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, 0, 0);
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+/* The CDBs of 11.3.5 to 11.3.7 and 11.3.14 to 11.3.16 */
+ATF_TC_WITHOUT_HEAD(rw_cdbs);
+ATF_TC_BODY(rw_cdbs, tc)
+{
+	static const struct {
+		uint8_t		cdb[16];
+		enum blk_op	op;
+		uint64_t	lba;
+		uint32_t	blocks;
+	} cmds[] = {
+		/* The upper 3 bits of the LBA in a 6-byte CDB are reserved. */
+		{ { 0x08, 0xe0, 0x12, 0x34, 5 }, BLK_READ, 0x1234, 5 },
+		{ { 0x08, 0x01, 0x00, 0x00, 1 }, BLK_READ, 0x10000, 1 },
+		{ { 0x0a, 0x1f, 0xff, 0xff, 1 }, BLK_WRITE, 0x1fffff, 1 },
+		{ { 0x0a, 0, 0, 2, 0 }, BLK_WRITE, 2, 256 },
+		{ { 0x08, 0, 0, 2, 0 }, BLK_READ, 2, 256 },
+		{ { 0x28, 0, 0x01, 0x02, 0x03, 0x04, 0, 0x01, 0x02 }, BLK_READ,
+		    0x01020304, 0x102 },
+		{ { 0x2a, 0, 0x01, 0x02, 0x03, 0x04, 0, 0x01, 0x02 }, BLK_WRITE,
+		    0x01020304, 0x102 },
+		{ { 0x88, 0, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 1, 2 }, BLK_READ,
+		    0x102030405, 0x102 },
+		{ { 0x8a, 0, 0, 0, 0, 1, 2, 3, 4, 5, 0, 0, 1, 2 }, BLK_WRITE,
+		    0x102030405, 0x102 },
+		/* DPO, RDPROTECT, and the context IDs of GROUP NUMBER */
+		{ { 0x28, 0xf0, 0, 0, 0, 9, 0x0f, 0, 1 }, BLK_READ, 9, 1 },
+		{ { 0x2a, 0xf0, 0, 0, 0, 9, 0x10, 0, 1 }, BLK_WRITE, 9, 1 },
+	};
+	static const uint8_t bad[][16] = {
+		/* A reserved GROUP NUMBER, 11.3.6.1 and 11.3.15.1 */
+		{ 0x28, 0, 0, 0, 0, 0, 0x10, 0, 1 },
+		{ 0x28, 0, 0, 0, 0, 0, 0x1f, 0, 1 },
+		{ 0x2a, 0, 0, 0, 0, 0, 0x11, 0, 1 },
+		{ 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x10 },
+		{ 0x8a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1f },
+		/* 4 GiB, more than EDTL can say */
+		{ 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0 },
+		{ 0x8a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1 },
+	};
+	struct t_disk a = { .path = "/a.img", .size = 1ll << 46,
+	    .sectsz = 4096 };
+	struct tctx *t;
+	size_t i;
+	int dir;
+
+	t_disk(&a);
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(cmds); i++) {
+		dir = cmds[i].op == BLK_READ ? T_IN : T_OUT;
+		t_cdb(t, 0, 0, cmds[i].cdb, dir, T_DATA, cmds[i].blocks *
+		    BLOCK);
+		/* A PRDT entry has at most 256 KiB. */
+		t_prdt(t, 0, cmds[i].blocks, T_DATA, BLOCK, BLOCK);
+		ring(t, 1);
+		ATF_REQUIRE_EQ_MSG(1, blk_npending(), "command %zu", i);
+		check_blk(0, cmds[i].op, cmds[i].lba, MIN(cmds[i].blocks,
+		    128));
+		while (blk_npending() > 0)
+			blk_done(0, 0, 0);
+		ATF_CHECK_EQ_MSG(0, ended(t, 0), "command %zu", i);
+	}
+	(void)blk_count();
+	for (i = 0; i < nitems(bad); i++)
+		ATF_CHECK_EQ_MSG(0x52400, scsi_code(t, 0, bad[i], bad[i][0] ==
+		    0x28 || bad[i][0] == 0x88 ? T_IN : T_OUT, BLOCK),
+		    "command %zu", i);
+	ATF_CHECK_EQ(0, blk_count());
+}
+
+/* UFS_LU_INFLIGHT requests at a time for each LU */
+ATF_TC_WITHOUT_HEAD(inflight_limit);
+ATF_TC_BODY(inflight_limit, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = new_ready("/a.img,lun.3.path=/b.img");
+	for (i = 0; i < 10; i++)
+		put_read(t, i, i * 100, 1);
+	ring(t, 0x3ff);
+	ATF_CHECK_EQ(8, blk_npending());
+	for (i = 0; i < 8; i++)
+		check_blk(i, BLK_READ, i * 100, 1);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(8, blk_npending());
+	check_blk(7, BLK_READ, 800, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_unanswered(t, 8);
+	check_unanswered(t, 9);
+
+	/* Another LU has its own queue. */
+	for (i = 10; i < 20; i++)
+		put10(t, i, 3, 0x28, i * 100, 1);
+	ring(t, 0xffc00);
+	ATF_CHECK_EQ(16, blk_npending());
+	for (i = 0; i < 16; i++)
+		ATF_CHECK_EQ(i < 8 ? 0 : 3, blk_lun(i));
+
+	/* A request that ends starts one of its own LU. */
+	blk_done(8, 0, 0);
+	ATF_CHECK_EQ(3, blk_lun(15));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, blk_lun(15));
+	check_blk(15, BLK_READ, 900, 1);
+	ATF_CHECK_EQ(16, blk_npending());
+	while (blk_npending() > 0)
+		blk_done(blk_npending() - 1, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	for (i = 1; i < 20; i++)
+		ATF_CHECK_EQ(0, sense_code(scsi_response(t, i, i < 10 ? 0 :
+		    3)->sense_data));
+}
+
+/*
+ * block_if delays a request that starts where another one ends, so such a
+ * command waits in the queue of the LU.
+ */
+ATF_TC_WITHOUT_HEAD(contiguous_held);
+ATF_TC_BODY(contiguous_held, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	put_write(t, 2, 102, 1);
+	put_read(t, 3, 99, 1);			/* ends where slot 0 starts */
+	put_read(t, 4, 0, 1);
+	ring(t, 0x03);
+	ATF_CHECK_EQ(1, blk_npending());
+	/* A command that does not follow a running one passes. */
+	ring(t, 0x1c);
+	ATF_CHECK_EQ(4, blk_npending());
+	check_blk(1, BLK_WRITE, 102, 1);
+	check_blk(2, BLK_READ, 99, 1);
+	check_blk(3, BLK_READ, 0, 1);
+	check_unanswered(t, 1);
+
+	/* The end of another command does not start it, this one does. */
+	blk_done(3, 0, 0);
+	ATF_CHECK_EQ(3, blk_npending());
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(3, blk_npending());
+	check_blk(2, BLK_READ, 101, 1);
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	for (i = 0; i < 5; i++)
+		ATF_CHECK_EQ(0, ended(t, i));
+
+	/* In a sequential read, every second command waits. */
+	for (i = 0; i < 8; i++)
+		put_read(t, i, 200 + i * 2, 2);
+	ring(t, 0xff);
+	ATF_CHECK_EQ(4, blk_npending());
+	for (i = 0; i < 4; i++)
+		check_blk(i, BLK_READ, 200 + i * 4, 2);
+	for (i = 0; i < 4; i++) {
+		blk_done(0, 0, 0);
+		ATF_CHECK_EQ(4, blk_npending());
+		check_blk(3, BLK_READ, 202 + i * 4, 2);
+	}
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	for (i = 0; i < 8; i++)
+		ATF_CHECK_EQ(0, ended(t, i));
+}
+
+/* A stream of reads that end where a command starts does not stop it. */
+ATF_TC_WITHOUT_HEAD(contiguous_stream);
+ATF_TC_BODY(contiguous_stream, tc)
+{
+	struct tctx *t;
+	int i, rounds;
+	bool started;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < 4; i++)
+		put_read(t, i, 99, 1);
+	put_read(t, 4, 100, 1);
+	put_read(t, 5, 100, 1);
+	ring(t, 0x1f);
+	ATF_REQUIRE_EQ(4, blk_npending());
+
+	/* Whenever a read of block 99 ends, the guest sends it again. */
+	started = false;
+	for (rounds = 0; !started && rounds < 100; rounds++) {
+		blk_done(0, 0, 0);
+		ring(t, 1u << (rounds % 4));
+		for (i = 0; i < blk_npending(); i++)
+			if (blk_req(i)->br_offset == 100 * BLOCK)
+				started = true;
+	}
+	ATF_CHECK_EQ_MSG(1, rounds, "%d rounds", rounds);
+	ATF_REQUIRE(started);
+
+	/* A new read of block 100 waits for the next one that ends. */
+	ATF_CHECK_EQ(5, blk_npending());
+	ring(t, 1u << 5);
+	ATF_CHECK_EQ(5, blk_npending());
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(5, blk_npending());
+	check_blk(4, BLK_READ, 100, 1);
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	for (i = 0; i < 6; i++)
+		ATF_CHECK_EQ(0, ended(t, i));
+
+	/* The slot is held again when it is used again. */
+	ring(t, 0x11);
+	ATF_CHECK_EQ(1, blk_npending());
+}
+
+/* 300 PRDT entries of 4 KiB need three requests, which run one by one. */
+ATF_TC_WITHOUT_HEAD(split_command);
+ATF_TC_BODY(split_command, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 1000, 300);
+	t_prdt(t, 0, 300, T_DATA, BLOCK, BLOCK);
+	/* Slot 1 starts where the first request ends, slot 2 the second. */
+	put_read(t, 1, 1128, 1);
+	put_read(t, 2, 1256, 1);
+	put_read(t, 3, 1300, 1);
+	ring(t, 0x0f);
+	ATF_CHECK_EQ(3, blk_npending());
+	check_blk(0, BLK_READ, 1000, 128);
+	ATF_CHECK_EQ(128, blk_req(0)->br_iovcnt);
+	check_blk(1, BLK_READ, 1256, 1);
+	check_blk(2, BLK_READ, 1300, 1);
+	blk_done(0, 0, 0);
+	check_unanswered(t, 0);
+	ATF_CHECK_EQ(4, blk_npending());
+	check_blk(2, BLK_READ, 1128, 128);
+	check_blk(3, BLK_READ, 1128, 1);
+	blk_done(2, 0, 0);
+	check_unanswered(t, 0);
+	ATF_CHECK_EQ(4, blk_npending());
+	check_blk(3, BLK_READ, 1256, 44);
+	ATF_CHECK_EQ(t_mem(t, T_DATA + 256 * BLOCK),
+	    blk_req(3)->br_iov[0].iov_base);
+	blk_done(3, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, 0, 0);
+	ATF_CHECK_EQ(3, blk_npending());
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(0, ended(t, 2));
+	ATF_CHECK_EQ(0, ended(t, 3));
+}
+
+/*
+ * The data of commands whose PRDT needs the bounce buffer twice: 400 entries of
+ * 28 bytes, then larger ones that do not end with a block.
+ */
+ATF_TC_WITHOUT_HEAD(rw_data);
+ATF_TC_BODY(rw_data, tc)
+{
+	static uint8_t disk[8 * BLOCK], data[8 * BLOCK];
+	struct ufshci_prdt_entry *prdt;
+	struct tctx *t;
+	uint64_t gpa;
+	size_t len, off;
+	int i, n, op;
+
+	t = new_ready("/a.img");
+	for (op = 0x28; op <= 0x2a; op += 2) {
+		put10(t, 0, 0, op, 40, 8);
+		prdt = prdt_of(t, 0);
+		gpa = T_DATA + 4;
+		for (i = 0, off = 0; off < sizeof(data); i++) {
+			len = MIN(i < 400 ? 28 : 5000, sizeof(data) - off);
+			memset(&prdt[i], 0, sizeof(prdt[i]));
+			prdt[i].data_base_address = gpa;
+			prdt[i].data_byte_count = len - 1;
+			off += len;
+			gpa += len + 8;
+		}
+		t_utrd(t, 0)->prdt_length = n = i;
+		memset(t_mem(t, T_DATA), T_FILL, 0x100000);
+		fill_pattern(op == 0x28 ? disk : data, sizeof(data), op);
+		memset(op == 0x28 ? data : disk, 0, sizeof(data));
+		if (op == 0x2a) {
+			for (i = 0, off = 0; i < n; i++) {
+				memcpy(t_mem(t, prdt[i].data_base_address),
+				    &data[off], prdt[i].data_byte_count + 1);
+				off += prdt[i].data_byte_count + 1;
+			}
+		}
+
+		(void)blk_count();
+		ring(t, 1);
+		for (off = 0; blk_npending() > 0; off += len) {
+			ATF_REQUIRE_EQ(1, blk_npending());
+			ATF_REQUIRE_EQ(op == 0x28 ? BLK_READ : BLK_WRITE,
+			    blk_op(0));
+			ATF_REQUIRE_EQ((off_t)(40 * BLOCK + off),
+			    blk_req(0)->br_offset);
+			len = blk_req(0)->br_resid;
+			ATF_REQUIRE(len <= sizeof(disk) - off);
+			/* 128 entries have less than a block. */
+			if (off == 0)
+				ATF_CHECK_EQ(BLOCK, len);
+			disk_copy(0, &disk[off]);
+			blk_done(0, 0, 0);
+		}
+		ATF_CHECK_EQ(sizeof(disk), off);
+		ATF_CHECK_EQ(3, blk_count());
+		ATF_CHECK_EQ(0, ended(t, 0));
+		check_residual_of(t, 0, 0, 0);
+		if (op == 0x28) {
+			for (i = 0, off = 0; i < n; i++) {
+				len = prdt[i].data_byte_count + 1;
+				memcpy(&data[off], t_mem(t,
+				    prdt[i].data_base_address), len);
+				off += len;
+				/* The gap to the next entry is not touched. */
+				ATF_REQUIRE_EQ(T_FILL, *(uint8_t *)t_mem(t,
+				    prdt[i].data_base_address + len));
+			}
+		}
+		ATF_CHECK_EQ(0, memcmp(disk, data, sizeof(disk)));
+	}
+}
+
+/* EDTL and the length in the CDB differ, 10.7.2.1. */
+ATF_TC_WITHOUT_HEAD(rw_residual);
+ATF_TC_BODY(rw_residual, tc)
+{
+	static uint8_t disk[2 * BLOCK];
+	const uint8_t *buf;
+	struct tctx *t;
+	int i;
+
+	t = new_ready("/a.img");
+	buf = t_mem(t, DATA(0));
+	memset(disk, 0x11, sizeof(disk));
+
+	/* EDTL is larger. */
+	for (i = 0; i < 2; i++) {
+		put10(t, 0, 0, i == 0 ? 0x28 : 0x2a, 7, 1);
+		t_cdb(t, 0, 0, CDB10(i == 0 ? 0x28 : 0x2a, 0, 7, 1), i == 0 ?
+		    T_IN : T_OUT, DATA(0), 3 * BLOCK);
+		ring(t, 1);
+		do_blk(i == 0 ? BLK_READ : BLK_WRITE, 7, 1);
+		ATF_CHECK_EQ(0, ended(t, 0));
+		check_residual_of(t, 0, RESP_U, 2 * BLOCK);
+	}
+
+	/* A read returns the first EDTL bytes. */
+	memset(t_mem(t, DATA(0)), T_FILL, 3 * BLOCK);
+	t_cdb(t, 0, 0, CDB10(0x28, 0, 7, 3), T_IN, DATA(0), BLOCK + 100);
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	check_blk(0, BLK_READ, 7, 1);
+	disk_copy(0, disk);
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	check_blk(0, BLK_READ, 8, 1);
+	disk_copy(0, &disk[BLOCK]);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, RESP_O, 2 * BLOCK - 100);
+	ATF_CHECK_EQ(0x11, buf[BLOCK + 99]);
+	ATF_CHECK_EQ(T_FILL, buf[BLOCK + 100]);
+
+	/* A write needs all its data, and nothing is written without it. */
+	(void)blk_count();
+	t_cdb(t, 0, 0, CDB10(0x2a, 0, 7, 3), T_OUT, DATA(0), 2 * BLOCK);
+	ring(t, 1);
+	ATF_CHECK_EQ(0x52400, ended(t, 0));
+	check_residual_of(t, 0, RESP_O, BLOCK);
+
+	/* A missing or wrong direction flag moves nothing. */
+	t_cdb(t, 0, 0, CDB10(0x2a, 0, 7, 1), T_NONE, DATA(0), BLOCK);
+	ring(t, 1);
+	ATF_CHECK_EQ(0x52400, ended(t, 0));
+	check_residual_of(t, 0, RESP_O, BLOCK);
+	t_cdb(t, 0, 0, CDB10(0x2a, 0, 7, 1), T_IN, DATA(0), BLOCK);
+	ring(t, 1);
+	ATF_CHECK_EQ(0x52400, ended(t, 0));
+	check_residual_of(t, 0, RESP_O, BLOCK);
+	t_cdb(t, 0, 0, CDB10(0x28, 0, 7, 1), T_OUT, DATA(0), BLOCK);
+	ring(t, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, RESP_O, BLOCK);
+
+	/* A length of 0 is no error. */
+	t_cdb(t, 0, 0, CDB10(0x28, FUA, 7, 0), T_IN, DATA(0), BLOCK);
+	ring(t, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, RESP_U, BLOCK);
+	t_cdb(t, 0, 0, CDB10(0x2a, FUA, 7, 0), T_NONE, 0, 0);
+	ring(t, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, 0, 0);
+	ATF_CHECK_EQ(0, blk_count());
+}
+
+/*
+ * Moves two blocks through two PRDT entries.  Their lengths are up to 3 bytes
+ * too short, and the model reads them as BLOCK.
+ */
+static void
+check_low_bits(struct tctx *t, uint8_t op, uint64_t gpa, const uint32_t len[2],
+    uint32_t edtl)
+{
+	static uint8_t disk[2 * BLOCK], data[2 * BLOCK];
+	struct ufshci_prdt_entry *prdt;
+	uint8_t *buf;
+	size_t i, off;
+
+	/* Entry 1 starts one block after the end of entry 0. */
+	buf = memset(t_mem(t, gpa), T_FILL, 3 * BLOCK);
+	if (op == 0x28) {
+		fill_pattern(disk, sizeof(disk), edtl);
+	} else {
+		fill_pattern(data, sizeof(data), edtl);
+		memcpy(buf, data, BLOCK);
+		memcpy(buf + 2 * BLOCK, data + BLOCK, BLOCK);
+	}
+	t_cdb(t, 0, 0, CDB10(op, 0, 7, 2), op == 0x28 ? T_IN : T_OUT, gpa,
+	    edtl);
+	t_prdt(t, 0, 2, gpa, BLOCK, 2 * BLOCK);
+	prdt = prdt_of(t, 0);
+	prdt[0].data_byte_count = len[0] - 1;
+	prdt[1].data_byte_count = len[1] - 1;
+
+	ring(t, 1);
+	for (off = 0; blk_npending() > 0; off += i) {
+		ATF_REQUIRE_EQ(1, blk_npending());
+		i = blk_req(0)->br_resid;
+		ATF_REQUIRE(i <= sizeof(disk) - off);
+		disk_copy(0, &disk[off]);
+		blk_done(0, 0, 0);
+	}
+	ATF_REQUIRE_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(sizeof(disk), off);
+	check_residual_of(t, 0, edtl < off ? RESP_O : 0, off - edtl);
+	if (op == 0x2a) {
+		ATF_CHECK_EQ(0, memcmp(data, disk, sizeof(disk)));
+		return;
+	}
+	ATF_CHECK_EQ(0, memcmp(disk, buf, BLOCK));
+	ATF_CHECK_EQ(0, memcmp(disk + BLOCK, buf + 2 * BLOCK, edtl - BLOCK));
+	for (i = BLOCK; i < 3 * BLOCK; i++) {
+		if (i < 2 * BLOCK || i >= BLOCK + edtl)
+			ATF_REQUIRE_EQ_MSG(T_FILL, buf[i], "byte %zu", i);
+	}
+}
+
+/* A guest that writes the exact length of each buffer into the PRDT */
+ATF_TC_WITHOUT_HEAD(rw_low_bits);
+ATF_TC_BODY(rw_low_bits, tc)
+{
+	struct tctx *t;
+	uint32_t len[2], missing;
+	uint64_t gpa;
+	int end, which;
+
+	t = new_ready("/a.img");
+	for (missing = 1; missing <= 3; missing++) {
+		/* The first entry, the second one, or both */
+		for (which = 1; which <= 3; which++) {
+			len[0] = BLOCK - ((which & 1) != 0 ? missing : 0);
+			len[1] = BLOCK - ((which & 2) != 0 ? missing : 0);
+			/* Also at the very end of guest memory */
+			for (end = 0; end < 2; end++) {
+				gpa = end ? T_MEM_SIZE - 3 * BLOCK : T_DATA;
+				check_low_bits(t, 0x28, gpa, len,
+				    len[0] + len[1]);
+				check_low_bits(t, 0x28, gpa, len, 2 * BLOCK);
+				check_low_bits(t, 0x2a, gpa, len, 2 * BLOCK);
+			}
+		}
+	}
+}
+
+/* 11.3.15.1: the data is on the medium before the response. */
+ATF_TC_WITHOUT_HEAD(fua_write);
+ATF_TC_BODY(fua_write, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	t_cdb(t, 0, 0, CDB10(0x2a, FUA, 100, 1), T_OUT, DATA(0), BLOCK);
+	/* Slot 1 starts where the write ends, and does not wait for a flush. */
+	put_read(t, 1, 101, 1);
+	ring(t, 0x3);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	check_blk(0, BLK_WRITE, 100, 1);
+	blk_done(0, 0, 0);
+	check_unanswered(t, 0);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_blk(0, BLK_FLUSH, 0, 0);
+	check_blk(1, BLK_READ, 101, 1);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	/* WRITE(16) */
+	t_cdb(t, 0, 0, CDB(0x8a, FUA, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 1),
+	    T_OUT, DATA(0), BLOCK);
+	ring(t, 1);
+	do_blk(BLK_WRITE, 5, 1);
+	do_flush();
+	ATF_CHECK_EQ(0, ended(t, 0));
+
+	/* A split command flushes once, after the last piece. */
+	t_cdb(t, 0, 0, CDB10(0x2a, FUA, 500, 200), T_OUT, DATA(0),
+	    200 * BLOCK);
+	t_prdt(t, 0, 200, T_DATA, BLOCK, BLOCK);
+	ring(t, 1);
+	do_blk(BLK_WRITE, 500, 128);
+	do_blk(BLK_WRITE, 628, 72);
+	do_flush();
+	ATF_CHECK_EQ(0, ended(t, 0));
+
+	/* 11.3.6.1: cached data is written before it is read. */
+	t_cdb(t, 0, 0, CDB10(0x28, FUA, 100, 1), T_IN, DATA(0), BLOCK);
+	ring(t, 1);
+	do_flush();
+	check_unanswered(t, 0);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+
+	/* A read-only disk has nothing to flush. */
+	t = new_ready("/a.img,ro");
+	t_cdb(t, 0, 0, CDB10(0x28, FUA, 100, 1), T_IN, DATA(0), BLOCK);
+	ring(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+/* 11.4.2.3.1 and the SWP bit of 11.4.2.1.1 */
+ATF_TC_WITHOUT_HEAD(write_cache);
+ATF_TC_BODY(write_cache, tc)
+{
+	uint8_t list[MODE_LEN];
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	memcpy(list, mode_sense(t, 0), sizeof(list));
+	put_write(t, 1, 100, 1);
+	put_write(t, 2, 200, 1);
+	ring(t, 1u << 1);
+	do_blk(BLK_WRITE, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	/* A MODE SELECT that turns WCE off ends after a flush. */
+	list[MODE_CACHE + 2] = 0;
+	memcpy(t_mem(t, DATA(0)), list, sizeof(list));
+	t_cdb(t, 0, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0, MODE_LEN), T_OUT,
+	    DATA(0), MODE_LEN);
+	ring(t, 1);
+	ATF_CHECK_EQ(1, blk_npending());
+	check_blk(0, BLK_FLUSH, 0, 0);
+	check_unanswered(t, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	/* Every write is flushed, WRITE(6) too. */
+	ring(t, 1u << 1);
+	do_blk(BLK_WRITE, 100, 1);
+	check_unanswered(t, 1);
+	do_flush();
+	ATF_CHECK_EQ(0, ended(t, 1));
+	t_cdb(t, 1, 0, CDB(0x0a, 0, 0, 1, 1), T_OUT, DATA(1), BLOCK);
+	ring(t, 1u << 1);
+	do_blk(BLK_WRITE, 1, 1);
+	do_flush();
+	ATF_CHECK_EQ(0, ended(t, 1));
+	/* A read is not. */
+	put_read(t, 1, 100, 1);
+	ring(t, 1u << 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	/* WCE counts when the data is written, see also write_cache_off. */
+	ring(t, 1u << 2);
+	ATF_CHECK_EQ(0, set_mode(t, WCE, 0));
+	do_blk(BLK_WRITE, 200, 1);
+	ATF_CHECK_EQ(0, ended(t, 2));
+	ring(t, 1u << 2);
+	do_blk(BLK_WRITE, 200, 1);
+	ATF_CHECK_EQ(0, ended(t, 2));
+
+	/* SWP stops all writes after the cached data is written. */
+	(void)blk_count();
+	ATF_CHECK_EQ(0, set_mode(t, WCE, SWP));
+	ATF_CHECK_EQ(1, blk_count());
+	ring(t, 1u << 2);
+	ATF_CHECK_EQ(0x72700, ended(t, 2));
+	ATF_CHECK_EQ(0, set_mode(t, WCE, 0));
+	ATF_CHECK_EQ(0, blk_count());
+
+	/* The flush fails, in a slot that had a write before. */
+	put_write(t, 0, 100, 1);
+	ring(t, 1);
+	do_blk(BLK_WRITE, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	memcpy(t_mem(t, DATA(0)), list, sizeof(list));
+	t_cdb(t, 0, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0, MODE_LEN), T_OUT,
+	    DATA(0), MODE_LEN);
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, 0);
+	ATF_CHECK_EQ(0x30c00, ended(t, 0));
+	check_residual_of(t, 0, 0, 0);
+}
+
+/*
+ * MODE SELECT turns WCE off or SWP on while a write runs.  Its flush can end
+ * before the data is written, so the write needs its own.
+ */
+ATF_TC_WITHOUT_HEAD(write_cache_off);
+ATF_TC_BODY(write_cache_off, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < 2; i++) {
+		/* Before the first piece is written */
+		put_write(t, 1, 100, 1);
+		ring(t, 1u << 1);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		ATF_CHECK_EQ(0, set_mode(t, i == 0 ? 0 : WCE, i == 0 ? 0 :
+		    SWP));
+		do_blk(BLK_WRITE, 100, 1);
+		check_unanswered(t, 1);
+		do_flush();
+		ATF_CHECK_EQ(0, ended(t, 1));
+		ATF_CHECK_EQ(0, blk_npending());
+		ATF_CHECK_EQ(0, set_mode(t, WCE, 0));
+
+		/* Between two pieces */
+		put_write(t, 1, 500, 200);
+		t_prdt(t, 1, 200, T_DATA, BLOCK, BLOCK);
+		ring(t, 1u << 1);
+		do_blk(BLK_WRITE, 500, 128);
+		ATF_CHECK_EQ(0, set_mode(t, i == 0 ? 0 : WCE, i == 0 ? 0 :
+		    SWP));
+		do_blk(BLK_WRITE, 628, 72);
+		check_unanswered(t, 1);
+		do_flush();
+		ATF_CHECK_EQ(0, ended(t, 1));
+		ATF_CHECK_EQ(0, set_mode(t, WCE, 0));
+	}
+
+	/* A write that fails needs no flush. */
+	put_write(t, 1, 100, 1);
+	ring(t, 1u << 1);
+	ATF_CHECK_EQ(0, set_mode(t, 0, 0));
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, BLOCK);
+	ATF_CHECK_EQ(0x30c00, ended(t, 1));
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+/* No MODE SELECT with WCE 0 or SWP 1 hides that the data was not written. */
+ATF_TC_WITHOUT_HEAD(mode_select_flush);
+ATF_TC_BODY(mode_select_flush, tc)
+{
+	uint8_t list[MODE_LEN];
+	struct tctx *t;
+	int i, slot;
+
+	for (i = 0; i < 2; i++) {
+		t = new_ready("/a.img");
+		memcpy(list, mode_sense(t, 0), sizeof(list));
+		if (i == 0)
+			list[MODE_CACHE + 2] = 0;
+		else
+			list[MODE_CONTROL + 4] = SWP;
+		for (slot = 0; slot < 2; slot++) {
+			memcpy(t_mem(t, DATA(slot)), list, sizeof(list));
+			t_cdb(t, slot, 0, CDB(0x55, 0x10, 0, 0, 0, 0, 0, 0,
+			    MODE_LEN), T_OUT, DATA(slot), MODE_LEN);
+		}
+
+		/* The flush fails, and the guest tries again. */
+		ring(t, 1);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		blk_done(0, EIO, 0);
+		ATF_CHECK_EQ(0x30c00, ended(t, 0));
+		ring(t, 1);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		check_unanswered(t, 0);
+		blk_done(0, EIO, 0);
+		ATF_CHECK_EQ(0x30c00, ended(t, 0));
+		ring(t, 1);
+		do_flush();
+		ATF_CHECK_EQ(0, ended(t, 0));
+
+		/* Two at the same time, and only one flush fails. */
+		ATF_CHECK_EQ(0, set_mode(t, WCE, 0));
+		/* set_mode() used the buffer of slot 0. */
+		memcpy(t_mem(t, DATA(0)), list, sizeof(list));
+		ring(t, 0x3);
+		ATF_REQUIRE_EQ(2, blk_npending());
+		blk_done(0, EIO, 0);
+		ATF_CHECK_EQ(0x30c00, ended(t, 0));
+		check_unanswered(t, 1);
+		do_flush();
+		ATF_CHECK_EQ(0, ended(t, 1));
+		ATF_CHECK_EQ(list[MODE_CACHE + 2], mode_sense(t, 0)[MODE_CACHE +
+		    2]);
+	}
+}
+
+/* 11.4.2.3.1: with RCD, a read gets its data from the medium. */
+ATF_TC_WITHOUT_HEAD(read_cache_off);
+ATF_TC_BODY(read_cache_off, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	ATF_CHECK_EQ(0, set_mode(t, WCE | RCD, 0));
+	put_read(t, 0, 100, 1);
+	ring(t, 1);
+	do_flush();
+	check_unanswered(t, 0);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	t_cdb(t, 0, 0, CDB(0x08, 0, 0, 1, 1), T_IN, DATA(0), BLOCK);
+	ring(t, 1);
+	do_flush();
+	do_blk(BLK_READ, 1, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	/* A write and a read without data do not flush. */
+	put_write(t, 0, 100, 1);
+	ring(t, 1);
+	do_blk(BLK_WRITE, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	put_read(t, 0, 100, 0);
+	ring(t, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	ATF_CHECK_EQ(0, set_mode(t, WCE, 0));
+	put_read(t, 0, 100, 1);
+	ring(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+
+	t = new_ready("/a.img,ro");
+	ATF_CHECK_EQ(0, set_mode(t, WCE | RCD, 0));
+	put_read(t, 0, 100, 1);
+	ring(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+/* 11.3.24 */
+ATF_TC_WITHOUT_HEAD(sync_cache);
+ATF_TC_BODY(sync_cache, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put10(t, 0, 0, 0x35, 0, 0);
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	check_blk(0, BLK_FLUSH, 0, 0);
+	check_unanswered(t, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, 0);
+	ATF_CHECK_EQ(0x30c00, ended(t, 0));
+
+	/* The LU has 16384 blocks.  A count of 0 means up to the last one. */
+	(void)blk_count();
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x35, 0, 0x3fff, 1), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x35, 0, 0x3fff, 0), T_NONE, 0));
+	/* SYNC_NV is ignored. */
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x35, 4, 0, 0), T_NONE, 0));
+	ATF_CHECK_EQ(3, blk_count());
+	ATF_CHECK_EQ(0x52100, scsi_code(t, 0, CDB10(0x35, 0, 0x3fff, 2),
+	    T_NONE, 0));
+	ATF_CHECK_EQ(0x52100, scsi_code(t, 0, CDB10(0x35, 0, 0x4000, 0),
+	    T_NONE, 0));
+	ATF_CHECK_EQ(0x52100, scsi_code(t, 0, CDB10(0x35, 0, 0xffffffff, 1),
+	    T_NONE, 0));
+	/* There is no response before the flush, so IMMED is not supported. */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB10(0x35, 2, 0, 0), T_NONE,
+	    0));
+
+	/* The file of a read-only disk cannot be flushed. */
+	t = new_ready("/a.img,ro");
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x35, 0, 0, 0), T_NONE, 0));
+	ATF_CHECK_EQ(0, blk_count());
+}
+
+/* 10.7.1.1 and SAM: an Ordered command waits, and later ones wait for it. */
+ATF_TC_WITHOUT_HEAD(attr_ordered);
+ATF_TC_BODY(attr_ordered, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 200, 1);
+	set_attr(t, 1, ORDERED);
+	put_read(t, 2, 300, 1);
+	put_read(t, 3, 400, 1);
+	put_test_unit_ready(t, 4);
+	put_read(t, 5, 500, 1);
+	set_attr(t, 5, ORDERED);
+	put_read(t, 6, 600, 1);
+	set_attr(t, 6, ORDERED);
+	ring(t, 0x7f);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_unanswered(t, 1);
+	check_unanswered(t, 4);
+	do_blk(BLK_READ, 200, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	/* The Simple commands run together, those without I/O too. */
+	ATF_CHECK_EQ(0, ended(t, 4));
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_blk(0, BLK_READ, 300, 1);
+	check_blk(1, BLK_READ, 400, 1);
+	blk_done(1, 0, 0);
+	do_blk(BLK_READ, 300, 1);
+	do_blk(BLK_READ, 500, 1);
+	check_unanswered(t, 6);
+	do_blk(BLK_READ, 600, 1);
+	ATF_CHECK_EQ(0, ended(t, 6));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* An Ordered command without I/O waits as well, on its own LU only. */
+	ring(t, 1);
+	set_attr(t, 4, ORDERED);
+	ring(t, 1u << 4);
+	check_unanswered(t, 4);
+	ring(t, 1u << 2);
+	ATF_CHECK_EQ(1, blk_npending());
+	ATF_CHECK_EQ(0x1e, scsi_in(t, 0xd0, CDB(0x12, 0, 0, 0, 36), 36)[0]);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 4));
+	do_blk(BLK_READ, 300, 1);
+	ATF_CHECK_EQ(0, ended(t, 2));
+
+	/* An Ordered command is split and flushed before the next one. */
+	t_cdb(t, 1, 0, CDB10(0x2a, FUA, 500, 200), T_OUT, DATA(0),
+	    200 * BLOCK);
+	t_prdt(t, 1, 200, T_DATA, BLOCK, BLOCK);
+	set_attr(t, 1, ORDERED);
+	ring(t, 0x06);
+	do_blk(BLK_WRITE, 500, 128);
+	do_blk(BLK_WRITE, 628, 72);
+	do_flush();
+	do_blk(BLK_READ, 300, 1);
+	ATF_CHECK_EQ(0, ended(t, 2));
+}
+
+ATF_TC_WITHOUT_HEAD(attr_head);
+ATF_TC_BODY(attr_head, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < 13; i++)
+		put_read(t, i, i * 100, 1);
+	set_attr(t, 9, ORDERED);
+	set_attr(t, 11, HEAD);
+	set_attr(t, 12, HEAD);
+	ring(t, 0x1fff);
+	ATF_REQUIRE_EQ(8, blk_npending());
+	/* Slots 11 and 12 pass the ones that wait, and run together. */
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(8, blk_npending());
+	check_blk(7, BLK_READ, 1100, 1);
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(8, blk_npending());
+	check_blk(7, BLK_READ, 1200, 1);
+	/* The others wait until both have ended. */
+	for (i = 0; i < 6; i++)
+		blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 11));
+	do_blk(BLK_READ, 1200, 1);
+	ATF_CHECK_EQ(0, ended(t, 12));
+	do_blk(BLK_READ, 800, 1);
+	do_blk(BLK_READ, 900, 1);
+	do_blk(BLK_READ, 1000, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* It starts at once while a Simple command runs. */
+	ring(t, 1);
+	ring(t, 1u << 9);
+	ring(t, 1u << 11);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_blk(1, BLK_READ, 1100, 1);
+	/* A later Simple command waits, a Head of Queue command does not. */
+	ring(t, 1u << 10);
+	put_test_unit_ready(t, 12);
+	set_attr(t, 12, HEAD);
+	ring(t, 1u << 12);
+	ATF_CHECK_EQ(0, ended(t, 12));
+	ATF_CHECK_EQ(2, blk_npending());
+	blk_done(1, 0, 0);
+	do_blk(BLK_READ, 0, 1);
+	do_blk(BLK_READ, 900, 1);
+	do_blk(BLK_READ, 1000, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+
+	/* It can have to wait for the end of a request, see contiguous_held. */
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	set_attr(t, 1, HEAD);
+	put_read(t, 2, 500, 1);
+	ring(t, 0x7);
+	ATF_CHECK_EQ(1, blk_npending());
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	do_blk(BLK_READ, 500, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+
+	/* The unused value 11b counts as Simple. */
+	set_attr(t, 0, 3);
+	set_attr(t, 2, 3);
+	ring(t, 0x5);
+	ATF_CHECK_EQ(2, blk_npending());
+}
+
+/* Commands without I/O use the queue too.  A full LU makes them wait. */
+ATF_TC_WITHOUT_HEAD(queue_without_io);
+ATF_TC_BODY(queue_without_io, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < 8; i++)
+		put_read(t, i, i * 100, 1);
+	put_test_unit_ready(t, 8);
+	ring(t, 0x7f);
+	ring(t, 1u << 8);
+	ATF_CHECK_EQ(0, ended(t, 8));
+	ring(t, 1u << 7);
+	ring(t, 1u << 8);
+	check_unanswered(t, 8);
+	blk_done(3, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 8));
+	ATF_CHECK_EQ(7, blk_npending());
+}
+
+/* 11.3.13 and 11.3.19 */
+ATF_TC_WITHOUT_HEAD(verify_prefetch);
+ATF_TC_BODY(verify_prefetch, tc)
+{
+	struct tctx *t;
+	const uint8_t *buf;
+	int i;
+
+	t = new_ready("/a.img");
+	buf = t_mem(t, T_DATA);
+	memset(t_mem(t, T_DATA), T_FILL, BLOCK);
+	/* Cached data is written first, then the blocks are read. */
+	t_cdb(t, 0, 0, CDB10(0x2f, 0, 50, 300), T_NONE, T_DATA, 0);
+	ring(t, 1);
+	do_flush();
+	ATF_REQUIRE_EQ(1, blk_npending());
+	check_blk(0, BLK_READ, 50, 128);
+	for (i = 0; i < blk_req(0)->br_iovcnt; i++)
+		memset(blk_req(0)->br_iov[i].iov_base, 0,
+		    blk_req(0)->br_iov[i].iov_len);
+	blk_done(0, 0, 0);
+	do_blk(BLK_READ, 178, 128);
+	check_unanswered(t, 0);
+	do_blk(BLK_READ, 306, 44);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, 0, 0);
+
+	/* No data goes to the guest, whatever it asks for. */
+	t_cdb(t, 0, 0, CDB10(0x2f, 0, 50, 1), T_IN, T_DATA, BLOCK);
+	ring(t, 1);
+	do_flush();
+	do_blk(BLK_READ, 50, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, RESP_U, BLOCK);
+	ATF_CHECK_EQ(T_FILL, buf[0]);
+	ring(t, 1);
+	do_flush();
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, BLOCK);
+	ATF_CHECK_EQ(0x31100, ended(t, 0));
+	check_residual_of(t, 0, RESP_U, BLOCK);
+
+	(void)blk_count();
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x2f, 0, 0, 0), T_NONE, 0));
+	ATF_CHECK_EQ(0x52100, scsi_code(t, 0, CDB10(0x2f, 0, 0x4000, 1),
+	    T_NONE, 0));
+	/* BYTCHK */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB10(0x2f, 2, 50, 1), T_OUT,
+	    BLOCK));
+
+	/* There is no cache to fill.  A length of 0 goes to the last block. */
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x34, 0, 50, 300), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x34, 2, 0x3fff, 1), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB10(0x34, 0, 0x3fff, 0), T_NONE, 0));
+	ATF_CHECK_EQ(0x52100, scsi_code(t, 0, CDB10(0x34, 0, 0x3fff, 2),
+	    T_NONE, 0));
+	ATF_CHECK_EQ(0x52100, scsi_code(t, 0, CDB10(0x34, 0, 0x4000, 0),
+	    T_NONE, 0));
+	ATF_CHECK_EQ(0, blk_count());
+}
+
+/* Fills in a parameter list of UNMAP and returns its length, 11.3.26.1. */
+static uint32_t
+unmap_list(uint8_t *list, int ndescs, uint64_t lba, uint32_t blocks)
+{
+	int i;
+
+	memset(list, 0, 8 + ndescs * 16);
+	be16enc(&list[0], 6 + ndescs * 16);
+	be16enc(&list[2], ndescs * 16);
+	for (i = 0; i < ndescs; i++) {
+		be64enc(&list[8 + i * 16], lba);
+		be32enc(&list[8 + i * 16 + 8], blocks);
+	}
+	return (8 + ndescs * 16);
+}
+
+static uint32_t
+unmap_code(struct tctx *t, uint8_t lun, const uint8_t *list, uint32_t len)
+{
+
+	return (scsi_out(t, lun, CDB(0x42, 0, 0, 0, 0, 0, 0, len >> 8, len),
+	    list, len));
+}
+
+/* The largest request, 32 MiB.  A request also ends at a multiple of this. */
+#define	UNMAP_BLOCKS	8192
+
+static void
+put_unmap(struct tctx *t, int slot, uint64_t lba, uint32_t blocks)
+{
+	uint32_t len;
+
+	len = unmap_list(t_mem(t, DATA(slot)), 1, lba, blocks);
+	t_cdb(t, slot, 0, CDB(0x42, 0, 0, 0, 0, 0, 0, len >> 8, len), T_OUT,
+	    DATA(slot), len);
+}
+
+/* A new device with an LU 0 that is large enough for several requests. */
+static struct tctx *
+new_unmap(void)
+{
+	static struct t_disk disk = { .path = "/a.img", .size = 1ll << 40,
+	    .sectsz = 512, .candelete = true };
+
+	t_disk(&disk);
+	return (new_ready("/a.img"));
+}
+
+/* 11.3.26 */
+ATF_TC_WITHOUT_HEAD(unmap);
+ATF_TC_BODY(unmap, tc)
+{
+	struct t_disk a = { .path = "/a.img", .size = 1ll << 40,
+	    .sectsz = 512, .candelete = true };
+	static uint8_t list[8 + 300 * 16];
+	struct tctx *t;
+	uint32_t len;
+
+	t_disk(&a);
+	t = new_ready("/a.img,lun.1.path=/b.img,lun.1.ro=true");
+	len = unmap_list(list, 1, 1000, 500);
+	memcpy(t_mem(t, DATA(0)), list, len);
+	t_cdb(t, 0, 0, CDB(0x42, 0, 0, 0, 0, 0, 0, 0, 24), T_OUT, DATA(0),
+	    len);
+	/* This one starts where the unmapped range ends. */
+	put_read(t, 1, 1500, 1);
+	ring(t, 0x3);
+	ATF_CHECK_EQ(1, blk_npending());
+	check_blk(0, BLK_DELETE, 1000, 500);
+	check_unanswered(t, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_residual_of(t, 0, 0, 0);
+	do_blk(BLK_READ, 1500, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, 500 * BLOCK);
+	ATF_CHECK_EQ(0x30c00, ended(t, 0));
+	check_residual_of(t, 0, 0, 0);
+
+	/* What B0h announces: one descriptor with up to 1048576 blocks */
+	(void)blk_count();
+	len = unmap_list(list, 1, (1u << 28) - 1048576, 1048576);
+	ATF_CHECK_EQ(0, unmap_code(t, 0, list, len));
+	ATF_CHECK_EQ(1048576 / UNMAP_BLOCKS, blk_count());
+	len = unmap_list(list, 1, 0, 1048577);
+	ATF_CHECK_EQ(0x52600, unmap_code(t, 0, list, len));
+	len = unmap_list(list, 2, 0, 1);
+	ATF_CHECK_EQ(0x52600, unmap_code(t, 0, list, len));
+	len = unmap_list(list, 300, 0, 1);
+	ATF_CHECK_EQ(0x52600, unmap_code(t, 0, list, len));
+	/* The model has a buffer of 4096 bytes and reads no more than that. */
+	ATF_CHECK_EQ(0x52600, scsi_code(t, 0, CDB(0x42, 0, 0, 0, 0, 0, 0,
+	    len >> 8, len), T_OUT, 4096));
+
+	len = unmap_list(list, 1, (1u << 28) - 1, 2);
+	ATF_CHECK_EQ(0x52100, unmap_code(t, 0, list, len));
+	len = unmap_list(list, 1, UINT64_MAX, 1);
+	ATF_CHECK_EQ(0x52100, unmap_code(t, 0, list, len));
+
+	/* No blocks, no descriptor, an incomplete one, and no list */
+	len = unmap_list(list, 1, 5, 0);
+	ATF_CHECK_EQ(0, unmap_code(t, 0, list, len));
+	len = unmap_list(list, 0, 0, 0);
+	ATF_CHECK_EQ(0, unmap_code(t, 0, list, len));
+	len = unmap_list(list, 1, 5, 1);
+	be16enc(&list[2], 15);
+	ATF_CHECK_EQ(0, unmap_code(t, 0, list, len));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x42), T_NONE, 0));
+
+	/* The list is too short for its header or for its descriptors. */
+	len = unmap_list(list, 1, 5, 1);
+	ATF_CHECK_EQ(0x51a00, unmap_code(t, 0, list, 7));
+	ATF_CHECK_EQ(0x51a00, unmap_code(t, 0, list, len - 1));
+	/* The guest offers less than the CDB says. */
+	ATF_CHECK_EQ(0x51a00, scsi_code(t, 0, CDB(0x42, 0, 0, 0, 0, 0, 0, 0,
+	    24), T_OUT, 16));
+	check_residual(t, RESP_O, 8);
+	/* ANCHOR */
+	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x42, 1, 0, 0, 0, 0, 0, 0,
+	    24), T_OUT, 24));
+
+	/* LU 1 is read-only and does not announce UNMAP. */
+	ATF_CHECK_EQ(0x52000, unmap_code(t, 1, list, len));
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(0, set_mode(t, WCE, SWP));
+	(void)blk_count();
+	ATF_CHECK_EQ(0x72700, unmap_code(t, 0, list, len));
+	ATF_CHECK_EQ(0, blk_count());
+}
+
+/* A long range is deleted by several requests, one after another. */
+ATF_TC_WITHOUT_HEAD(unmap_split);
+ATF_TC_BODY(unmap_split, tc)
+{
+	static const struct {
+		uint64_t lba;
+		uint32_t blocks;
+		int	n;		/* requests */
+		uint32_t first;		/* lengths of the first and the last */
+		uint32_t last;
+	} cases[] = {
+		{ 0, 8191, 1, 8191, 8191 },
+		{ 0, 8192, 1, 8192, 8192 },
+		{ 0, 8193, 2, 8192, 1 },
+		{ 16384, 8193, 2, 8192, 1 },
+		{ 0, 20000, 3, 8192, 3616 },
+		/* The range starts inside a unit of 8192 blocks. */
+		{ 5, 8187, 1, 8187, 8187 },
+		{ 5, 8188, 2, 8187, 1 },
+		{ 5, 8192, 2, 8187, 5 },
+		{ 8191, 2, 2, 1, 1 },
+		{ 8190, 8195, 3, 2, 1 },
+		/* The longest range, at the end of the LU */
+		{ (1u << 28) - 1048576, 1048576, 128, 8192, 8192 },
+		{ 1, 1048576, 129, 8191, 1 },
+	};
+	static const uint8_t caches[] = { WCE, 0 };
+	struct tctx *t;
+	uint64_t lba;
+	uint32_t len;
+	size_t c, i;
+	int n;
+
+	t = new_unmap();
+	for (c = 0; c < nitems(caches); c++) {
+		ATF_REQUIRE_EQ(0, set_mode(t, caches[c], 0));
+		for (i = 0; i < nitems(cases); i++) {
+			(void)blk_count();
+			put_unmap(t, 0, cases[i].lba, cases[i].blocks);
+			ring(t, 1);
+			lba = cases[i].lba;
+			for (n = 0; n < cases[i].n; n++) {
+				len = n == 0 ? cases[i].first :
+				    n == cases[i].n - 1 ? cases[i].last :
+				    UNMAP_BLOCKS;
+				check_unanswered(t, 0);
+				do_blk(BLK_DELETE, lba, len);
+				lba += len;
+			}
+			ATF_CHECK_EQ(cases[i].lba + cases[i].blocks, lba);
+			/* One answer, and no flush */
+			ATF_CHECK_EQ(0, blk_npending());
+			ATF_CHECK_EQ_MSG(cases[i].n, blk_count(), "case %zu",
+			    i);
+			ATF_CHECK_EQ(0, ended(t, 0));
+			check_residual_of(t, 0, 0, 0);
+		}
+	}
+}
+
+/* An error ends the command, and nothing is deleted after it. */
+ATF_TC_WITHOUT_HEAD(unmap_error);
+ATF_TC_BODY(unmap_error, tc)
+{
+	/* The requests have 8187, 8192 and 3626 blocks. */
+	static const struct {
+		int	nth;		/* of these requests fails */
+		int	error;
+		ssize_t	resid;
+	} errors[] = {
+		{ 0, EIO, 8187 * BLOCK },
+		{ 1, EIO, 8192 * BLOCK },
+		{ 1, 0, 512 },			/* only a part is deleted */
+		{ 2, EIO, 3626 * BLOCK },
+	};
+	struct tctx *t;
+	size_t i;
+	int n, nth;
+
+	t = new_unmap();
+	for (i = 0; i < nitems(errors); i++) {
+		(void)blk_count();
+		put_unmap(t, 0, 5, 20005);
+		ring(t, 1);
+		for (n = 0; n < errors[i].nth; n++)
+			blk_done(0, 0, 0);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		blk_done(0, errors[i].error, errors[i].resid);
+		ATF_CHECK_EQ_MSG(0x30c00, ended(t, 0), "case %zu", i);
+		check_residual_of(t, 0, 0, 0);
+		ATF_CHECK_EQ(0, blk_npending());
+		ATF_CHECK_EQ(errors[i].nth + 1, blk_count());
+	}
+
+	/* block_if does not take a request. */
+	for (nth = 0; nth < 3; nth++) {
+		put_unmap(t, 0, 5, 20005);
+		for (n = 0; n <= nth; n++) {
+			if (n == nth)
+				blk_fail(E2BIG);
+			if (n == 0)
+				ring(t, 1);
+			else
+				blk_done(0, 0, 0);
+		}
+		ATF_CHECK_EQ_MSG(0x30c00, ended(t, 0), "nth %d", nth);
+		check_residual_of(t, 0, 0, 0);
+		ATF_CHECK_EQ(0, blk_npending());
+		ATF_CHECK_EQ(nth, blk_count());
+	}
+
+	/* The next command in the slot starts from its own beginning. */
+	put_unmap(t, 0, 30000, 5000);
+	ring(t, 1);
+	do_blk(BLK_DELETE, 30000, 2768);
+	do_blk(BLK_DELETE, 32768, 2232);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+/* Other commands wait for one request at most, except for an Ordered one. */
+ATF_TC_WITHOUT_HEAD(unmap_queue);
+ATF_TC_BODY(unmap_queue, tc)
+{
+	struct tctx *t;
+
+	t = new_unmap();
+	put_unmap(t, 0, 0, 20000);
+	put_read(t, 1, 8192, 1);
+	put_read(t, 2, 20000, 1);
+	t_cdb(t, 4, 0, CDB(0x00), T_NONE, 0, 0);
+	set_attr(t, 4, ORDERED);
+	ring(t, 0x17);
+	/* Only the read that starts where the first request ends waits. */
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_blk(0, BLK_DELETE, 0, 8192);
+	check_blk(1, BLK_READ, 20000, 1);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 2));
+	blk_done(0, 0, 0);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_blk(0, BLK_DELETE, 8192, 8192);
+	check_blk(1, BLK_READ, 8192, 1);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	do_blk(BLK_DELETE, 8192, 8192);
+	/* The queue is not empty before the last request has ended. */
+	ATF_CHECK_EQ(0xff, write_attr(t, 0x0c, 4));
+	check_unanswered(t, 4);
+	do_blk(BLK_DELETE, 16384, 3616);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 4));
+	ATF_CHECK_EQ(0, write_attr(t, 0x0c, 4));
+}
+
+ATF_TC_WITHOUT_HEAD(io_error);
+ATF_TC_BODY(io_error, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 2);
+	put_write(t, 1, 200, 2);
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, 2 * BLOCK);
+	ATF_CHECK_EQ(0x31100, ended(t, 0));
+	check_residual_of(t, 0, RESP_U, 2 * BLOCK);
+	ring(t, 1u << 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, ENOSPC, 2 * BLOCK);
+	ATF_CHECK_EQ(0x30c00, ended(t, 1));
+	check_residual_of(t, 1, RESP_U, 2 * BLOCK);
+
+	/* A short transfer has no error number. */
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, 0, 512);
+	ATF_CHECK_EQ(0x31100, ended(t, 0));
+	ring(t, 1u << 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, 0, 512);
+	ATF_CHECK_EQ(0x30c00, ended(t, 1));
+
+	/* Later commands are not affected. */
+	ring(t, 0x3);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	blk_done(0, 0, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	/* The flush of a write fails. */
+	t_cdb(t, 1, 0, CDB10(0x2a, FUA, 100, 1), T_OUT, DATA(1), BLOCK);
+	ring(t, 1u << 1);
+	do_blk(BLK_WRITE, 100, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, 0);
+	ATF_CHECK_EQ(0x30c00, ended(t, 1));
+	check_residual_of(t, 1, 0, 0);
+	/* Without the data there is no flush, also not by the next command. */
+	ring(t, 1u << 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, BLOCK);
+	ATF_CHECK_EQ(0x30c00, ended(t, 1));
+	ATF_CHECK_EQ(0, blk_npending());
+	put_test_unit_ready(t, 1);
+	ring(t, 1u << 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(0, blk_npending());
+	/* The flush before a read fails, so nothing is read. */
+	t_cdb(t, 1, 0, CDB10(0x28, FUA, 100, 1), T_IN, DATA(1), BLOCK);
+	ring(t, 1u << 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, 0);
+	ATF_CHECK_EQ(0x30c00, ended(t, 1));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* A command that waits starts after one that failed. */
+	put_read(t, 0, 100, 2);
+	put_read(t, 1, 102, 1);
+	ring(t, 0x3);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	blk_done(0, EIO, 2 * BLOCK);
+	do_blk(BLK_READ, 102, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+}
+
+/* An error after a part of the data was moved */
+ATF_TC_WITHOUT_HEAD(late_error);
+ATF_TC_BODY(late_error, tc)
+{
+	struct ufshci_prdt_entry *prdt;
+	struct tctx *t;
+	int op;
+
+	t = new_ready("/a.img");
+	for (op = 0x28; op <= 0x2a; op += 2) {
+		put10(t, 0, 0, op, 1000, 300);
+		t_prdt(t, 0, 300, T_DATA, BLOCK, BLOCK);
+		(void)blk_count();
+		ring(t, 1);
+		blk_done(0, 0, 0);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		blk_done(0, EIO, 128 * BLOCK);
+		ATF_CHECK_EQ(op == 0x28 ? 0x31100 : 0x30c00, ended(t, 0));
+		check_residual_of(t, 0, RESP_U, 172 * BLOCK);
+		ATF_CHECK_EQ(2, blk_count());
+
+		ring(t, 1);
+		blk_done(0, 0, 0);
+		ATF_REQUIRE_EQ(1, blk_npending());
+		blk_done(0, 0, 512);
+		ATF_CHECK_EQ(op == 0x28 ? 0x31100 : 0x30c00, ended(t, 0));
+		ATF_CHECK_EQ(2, blk_count());
+
+		/* The table ends in the second piece. */
+		t_prdt(t, 0, 200, T_DATA, BLOCK, BLOCK);
+		ring(t, 1);
+		blk_done(0, 0, 0);
+		check_completed(t, 0, 0x03);
+		ATF_CHECK_EQ(1, blk_count());
+
+		/* It has a bad entry there. */
+		t_prdt(t, 0, 300, T_DATA, BLOCK, BLOCK);
+		prdt = prdt_of(t, 0);
+		prdt[150].data_base_address++;
+		ring(t, 1);
+		blk_done(0, 0, 0);
+		check_completed(t, 0, 0x02);
+		ATF_CHECK_EQ(1, blk_count());
+	}
+
+	/* The last block goes through the bounce buffer, which has no room. */
+	t_cdb(t, 0, 0, CDB10(0x28, 0, 7, 2), T_IN, T_DATA, BLOCK + 100);
+	t_prdt(t, 0, 1, T_DATA, BLOCK + 60, 0);
+	ring(t, 1);
+	do_blk(BLK_READ, 7, 1);
+	do_blk(BLK_READ, 8, 1);
+	check_completed(t, 0, 0x03);
+
+	/* An address outside guest memory */
+	put10(t, 0, 0, 0x28, 1000, 300);
+	t_prdt(t, 0, 300, T_DATA, BLOCK, BLOCK);
+	prdt = prdt_of(t, 0);
+	prdt[150].data_base_address = T_MEM_SIZE;
+	put_read(t, 1, 1500, 1);
+	set_attr(t, 1, ORDERED);
+	(void)blk_count();
+	ring(t, 0x3);
+	blk_done(0, 0, 0);
+	ATF_CHECK((t_rd(t, 0x20) & (1u << 17)) != 0);	/* IS.SBFES */
+	check_unanswered(t, 0);
+	/* The queue goes on. */
+	do_blk(BLK_READ, 1500, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(2, blk_count());
+}
+
+/* block_if does not take the request. */
+ATF_TC_WITHOUT_HEAD(blockif_refuses);
+ATF_TC_BODY(blockif_refuses, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_write(t, 1, 200, 1);
+	put_read(t, 2, 101, 1);
+	put10(t, 3, 0, 0x35, 0, 0);
+	blk_fail(E2BIG);
+	ring(t, 0x7);
+	ATF_CHECK_EQ(0x31100, ended(t, 0));
+	/* Slot 0 does not hold back slot 2. */
+	ATF_REQUIRE_EQ(2, blk_npending());
+	blk_done(0, 0, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(0, ended(t, 2));
+	blk_fail(E2BIG);
+	ring(t, 1u << 1);
+	ATF_CHECK_EQ(0x30c00, ended(t, 1));
+	blk_fail(E2BIG);
+	ring(t, 1u << 3);
+	ATF_CHECK_EQ(0x30c00, ended(t, 3));
+
+	/* The next request of a split command */
+	put_read(t, 0, 1000, 300);
+	t_prdt(t, 0, 300, T_DATA, BLOCK, BLOCK);
+	ring(t, 1);
+	blk_fail(E2BIG);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0x31100, ended(t, 0));
+	check_residual_of(t, 0, RESP_U, 172 * BLOCK);
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+/* The callback can run before block_if returns to the model. */
+ATF_TC_WITHOUT_HEAD(blockif_fast);
+ATF_TC_BODY(blockif_fast, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = new_ready("/a.img");
+	blk_sync(true);
+	for (i = 0; i < 32; i++) {
+		put10(t, i, 0, i % 2 == 0 ? 0x28 : 0x2a, 100 + i / 2, 1);
+		set_attr(t, i, i % 5 == 0 ? ORDERED : i % 7 == 0 ? HEAD :
+		    SIMPLE);
+	}
+	t_cdb(t, 9, 0, CDB10(0x2a, FUA, 500, 300), T_OUT, DATA(0),
+	    300 * BLOCK);
+	t_prdt(t, 9, 300, T_DATA, BLOCK, BLOCK);
+	(void)blk_count();
+	ring(t, 0xffffffff);
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+	ATF_CHECK_EQ(31 + 4, blk_count());
+	for (i = 0; i < 32; i++)
+		ATF_CHECK_EQ(0, ended(t, i));
+}
+
+/* The LU has 16384 blocks. */
+ATF_TC_WITHOUT_HEAD(lba_range);
+ATF_TC_BODY(lba_range, tc)
+{
+	static const struct {
+		uint8_t	cdb[16];
+		int	dir;
+	} bad[] = {
+		{ { 0x28, 0, 0, 0, 0x3f, 0xff, 0, 0, 2 }, T_IN },
+		{ { 0x28, 0, 0, 0, 0x40, 0x00, 0, 0, 1 }, T_IN },
+		{ { 0x28, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 1 }, T_IN },
+		{ { 0x28, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0 }, T_IN },
+		{ { 0x28, 0, 0xff, 0xff, 0xff, 0xff, 0, 0xff, 0xff }, T_IN },
+		{ { 0x2a, 0, 0, 0, 0x3f, 0xff, 0, 0, 2 }, T_OUT },
+		{ { 0x2a, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 1 }, T_OUT },
+		{ { 0x08, 0, 0x3f, 0xff, 2 }, T_IN },
+		{ { 0x0a, 0, 0x3f, 0x01, 0 }, T_OUT },
+		/* These sums wrap around in 64 bits. */
+		{ { 0x88, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		    0, 0, 0, 1 }, T_IN },
+		{ { 0x8a, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		    0, 0, 0, 1 }, T_OUT },
+		{ { 0x88, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+		    0xff, 0xff, 0xff, 0xff }, T_IN },
+		/* This LBA becomes 0 when it is turned into an offset. */
+		{ { 0x88, 0, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+		    T_IN },
+		{ { 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff },
+		    T_IN },
+	};
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(bad); i++) {
+		ATF_CHECK_EQ_MSG(0x52100, scsi_code(t, 0, bad[i].cdb,
+		    bad[i].dir, BLOCK), "command %zu", i);
+		check_residual(t, RESP_U, BLOCK);
+	}
+	ATF_CHECK_EQ(0, blk_count());
+
+	put_read(t, 0, 0x3fff, 1);
+	ring(t, 1);
+	do_blk(BLK_READ, 0x3fff, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	put_write(t, 0, 0x3ff0, 16);
+	ring(t, 1);
+	do_blk(BLK_WRITE, 0x3ff0, 16);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+ATF_TC_WITHOUT_HEAD(read_only);
+ATF_TC_BODY(read_only, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img,ro");
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 0, CDB10(0x2a, 0, 5, 1), T_OUT,
+	    BLOCK));
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 0, CDB(0x0a, 0, 0, 5, 1), T_OUT,
+	    BLOCK));
+	ATF_CHECK_EQ(0x72700, scsi_code(t, 0, CDB(0x8a, 0, 0, 0, 0, 0, 0, 0, 0,
+	    5, 0, 0, 0, 1), T_OUT, BLOCK));
+	/* Neither SWP nor WCE needs a flush here. */
+	ATF_CHECK_EQ(0, set_mode(t, 0, SWP));
+	ATF_CHECK_EQ(0, blk_count());
+	put_read(t, 0, 5, 1);
+	ring(t, 1);
+	do_blk(BLK_READ, 5, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	/* VERIFY only reads. */
+	put10(t, 0, 0, 0x2f, 5, 1);
+	ring(t, 1);
+	do_blk(BLK_READ, 5, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+ATF_TC_WITHOUT_HEAD(doorbell_again);
+ATF_TC_BODY(doorbell_again, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	ring(t, 1);
+	ring(t, 1);
+	ATF_CHECK_EQ(1, blk_npending());
+	/* Slot 1 waits for slot 0. */
+	ring(t, 0x3);
+	ring(t, 0x3);
+	ATF_CHECK_EQ(1, blk_npending());
+	(void)t_irqs(t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(2, t_irqs(t));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* The slot can be used again. */
+	ring(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
+/* The PRDT is shorter than the data. */
+ATF_TC_WITHOUT_HEAD(prdt_short);
+ATF_TC_BODY(prdt_short, tc)
+{
+	const uint8_t *buf;
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img");
+	buf = memset(t_mem(t, T_DATA), T_FILL, 4 * BLOCK);
+	(void)blk_count();
+	put_read(t, 0, 100, 4);
+	t_prdt(t, 0, 1, T_DATA, 3 * BLOCK, 0);
+	ring(t, 1);
+	check_completed(t, 0, 0x03);
+	put_write(t, 0, 100, 4);
+	t_prdt(t, 0, 3, T_DATA, BLOCK, BLOCK);
+	ring(t, 1);
+	check_completed(t, 0, 0x03);
+	put_read(t, 0, 100, 1);
+	t_utrd(t, 0)->prdt_length = 0;
+	ring(t, 1);
+	check_completed(t, 0, 0x03);
+	/* Neither the buffer nor what follows it was used. */
+	for (i = 0; i < 4 * BLOCK; i++)
+		ATF_REQUIRE_EQ(T_FILL, buf[i]);
+	ATF_CHECK_EQ(0, blk_count());
+
+	/* An entry with an address that is not a multiple of 4 */
+	put_read(t, 0, 100, 1);
+	prdt_of(t, 0)->data_base_address += 2;
+	ring(t, 1);
+	check_completed(t, 0, 0x02);
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+}
+
+/* Table 14-27 note 8, and 12.2.3.3 for the purge */
+ATF_TC_WITHOUT_HEAD(query_queue_busy);
+ATF_TC_BODY(query_queue_busy, tc)
+{
+	static const uint8_t idle_only[] = { 0x07, 0x08, 0x0c };
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img,lun.3.path=/b.img");
+	put10(t, 0, 3, 0x28, 100, 1);
+	ring(t, 1);
+	for (i = 0; i < nitems(idle_only); i++) {
+		ATF_CHECK_EQ(0xff, write_attr(t, idle_only[i], 4));
+		ATF_CHECK(read_attr(t, idle_only[i]) != 4);
+	}
+	ATF_CHECK_EQ(0, write_attr(t, 0x0a, 2));
+	ATF_CHECK_EQ(0xff, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x06));
+	ATF_CHECK_EQ(0x04, read_attr(t, 0x06));
+	ATF_CHECK_EQ(0, read_attr(t, 0x06));
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x06));
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x01));
+
+	blk_done(0, 0, 0);
+	for (i = 0; i < nitems(idle_only); i++) {
+		ATF_CHECK_EQ(0, write_attr(t, idle_only[i], 4));
+		ATF_CHECK_EQ(4, read_attr(t, idle_only[i]));
+	}
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_SET_FLAG, 0x06));
+	ATF_CHECK_EQ(0x05, read_attr(t, 0x06));
+}
+
+static void
+ring_slot_1(void *arg)
+{
+
+	ring(arg, 1u << 1);
+	ATF_CHECK_EQ(0, blk_npending());
+	/* The queue is empty as soon as the guest can see the response. */
+	ATF_CHECK_EQ(0xff, write_attr(arg, 0x0c, 4));
+}
+
+static void
+write_rtt(void *arg)
+{
+
+	ATF_CHECK_EQ(0, write_attr(arg, 0x0c, 5));
+}
+
+/* What another vCPU does while the response of slot 0 is written */
+ATF_TC_WITHOUT_HEAD(queue_while_ending);
+ATF_TC_BODY(queue_while_ending, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 200, 1);
+	set_attr(t, 1, ORDERED);
+	/* An Ordered command waits until it is written. */
+	ring(t, 1);
+	t_on_map(ring_slot_1, t);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	do_blk(BLK_READ, 200, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	/* So does a Simple one, after an Ordered or a Head of Queue command. */
+	set_attr(t, 0, ORDERED);
+	set_attr(t, 1, SIMPLE);
+	ring(t, 1);
+	t_on_map(ring_slot_1, t);
+	blk_done(0, 0, 0);
+	do_blk(BLK_READ, 200, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	/* The command itself has left the queue. */
+	ring(t, 1);
+	t_on_map(write_rtt, t);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(5, read_attr(t, 0x0c));
+}
+
+/* A read that a controller reset dropped ends without a trace. */
+ATF_TC_WITHOUT_HEAD(reset_during_read);
+ATF_TC_BODY(reset_during_read, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	t_wr(t, 0x34, 0);
+	t_up(t);
+	(void)t_irqs(t);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0x0f, t_utrd(t, 0)->overall_command_status);
+	check_after_reset(t);
+	ring(t, 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, pci_identity);
@@ -4823,14 +7249,58 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, sense_codes);
 	ATF_TP_ADD_TC(tp, absent_lun);
 	ATF_TP_ADD_TC(tp, wlun_filter);
+	ATF_TP_ADD_TC(tp, boot_wlun_read);
 	ATF_TP_ADD_TC(tp, residual);
 	ATF_TP_ADD_TC(tp, send_diagnostic);
 	ATF_TP_ADD_TC(tp, write_buffer);
 	ATF_TP_ADD_TC(tp, format_unit);
+	ATF_TP_ADD_TC(tp, format_lu);
+	ATF_TP_ADD_TC(tp, format_large);
+	ATF_TP_ADD_TC(tp, format_device);
+	ATF_TP_ADD_TC(tp, format_swp);
+	ATF_TP_ADD_TC(tp, format_error);
+	ATF_TP_ADD_TC(tp, format_queue);
+	ATF_TP_ADD_TC(tp, format_ordered);
+	ATF_TP_ADD_TC(tp, format_device_queue);
 	ATF_TP_ADD_TC(tp, scsi_bad_buffer);
 	ATF_TP_ADD_TC(tp, inquiry_low_bits);
 	ATF_TP_ADD_TC(tp, command_set_type);
 	ATF_TP_ADD_TC(tp, desc_two_lus);
+
+	ATF_TP_ADD_TC(tp, read_basic);
+	ATF_TP_ADD_TC(tp, rw_cdbs);
+	ATF_TP_ADD_TC(tp, inflight_limit);
+	ATF_TP_ADD_TC(tp, contiguous_held);
+	ATF_TP_ADD_TC(tp, contiguous_stream);
+	ATF_TP_ADD_TC(tp, split_command);
+	ATF_TP_ADD_TC(tp, rw_data);
+	ATF_TP_ADD_TC(tp, rw_residual);
+	ATF_TP_ADD_TC(tp, rw_low_bits);
+	ATF_TP_ADD_TC(tp, fua_write);
+	ATF_TP_ADD_TC(tp, write_cache);
+	ATF_TP_ADD_TC(tp, write_cache_off);
+	ATF_TP_ADD_TC(tp, mode_select_flush);
+	ATF_TP_ADD_TC(tp, read_cache_off);
+	ATF_TP_ADD_TC(tp, sync_cache);
+	ATF_TP_ADD_TC(tp, attr_ordered);
+	ATF_TP_ADD_TC(tp, attr_head);
+	ATF_TP_ADD_TC(tp, queue_without_io);
+	ATF_TP_ADD_TC(tp, verify_prefetch);
+	ATF_TP_ADD_TC(tp, unmap);
+	ATF_TP_ADD_TC(tp, unmap_split);
+	ATF_TP_ADD_TC(tp, unmap_error);
+	ATF_TP_ADD_TC(tp, unmap_queue);
+	ATF_TP_ADD_TC(tp, io_error);
+	ATF_TP_ADD_TC(tp, late_error);
+	ATF_TP_ADD_TC(tp, blockif_refuses);
+	ATF_TP_ADD_TC(tp, blockif_fast);
+	ATF_TP_ADD_TC(tp, lba_range);
+	ATF_TP_ADD_TC(tp, read_only);
+	ATF_TP_ADD_TC(tp, doorbell_again);
+	ATF_TP_ADD_TC(tp, prdt_short);
+	ATF_TP_ADD_TC(tp, query_queue_busy);
+	ATF_TP_ADD_TC(tp, queue_while_ending);
+	ATF_TP_ADD_TC(tp, reset_during_read);
 
 	return (atf_no_error());
 }

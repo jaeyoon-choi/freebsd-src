@@ -16,6 +16,10 @@
 #include <sys/linker_set.h>
 
 #include <atf-c.h>
+#include <errno.h>
+#include <pthread.h>
+#include <pthread_np.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +46,7 @@ SET_DECLARE(pci_devemu_set, struct pci_devemu);
 #define	T_UIC_NO_RESULT	0xff
 
 #define	T_MAX_BLK	256
+#define	T_BLK_LIMIT	(BLOCKIF_RING_MAX + 8)	/* BLOCKIF_MAXREQ */
 #define	T_MAX_DISKS	8
 #define	T_MAX_TIMERS	16
 
@@ -49,6 +54,8 @@ struct blockif_ctxt {
 	const struct t_disk *disk;
 	bool		ro;
 	int		bootindex;
+	int		lun;
+	int		nreqs;	/* a request counts until its callback ends */
 };
 
 static struct t_disk default_disk = {
@@ -65,13 +72,23 @@ struct mevent {
 	bool		enabled;
 };
 
+struct t_blk {
+	struct blockif_ctxt *bc;
+	struct blockif_req *breq;
+	enum blk_op	op;
+};
+
 /* State shared by all devices of one test. */
 static struct {
 	int		next_slot;
 	struct t_disk	*disks[T_MAX_DISKS];
 	int		ndisks;
-	struct blockif_req *blk[T_MAX_BLK];
+	pthread_mutex_t	blk_mtx;	/* protects the requests */
+	struct t_blk	blk[T_MAX_BLK];
 	int		nblk;
+	int		blk_count;
+	int		blk_error;
+	bool		blk_sync;
 	struct mevent	timers[T_MAX_TIMERS];
 	int		timer_starts;
 	bool		timer_fail;
@@ -80,14 +97,36 @@ static struct {
 	void		*hold_arg;
 	struct ufs_task	*held[T_SLOTS];
 	int		nheld;
-	struct ufs_dev	*dev;
-	void		(*map_func)(void *);
+	/* These two are used on every thread that ends a task. */
+	_Atomic(struct ufs_dev *) dev;
+	_Atomic(void (*)(void *)) map_func;
 	void		*map_arg;
 } env = {
 	.next_slot = 4,
+	.blk_mtx = PTHREAD_MUTEX_INITIALIZER,
 };
 
 int raw_stdio;
+
+/*
+ * The model must not hold a lock of the device layer when it calls block_if or
+ * the controller, which maps guest memory in all functions for that layer.
+ */
+static void
+check_unlocked(void)
+{
+	struct ufs_dev *dev = env.dev;
+	int i;
+
+	if (dev == NULL)
+		return;
+	ATF_REQUIRE(!pthread_mutex_isowned_np(&dev->mtx));
+	for (i = 0; i < UFS_MAX_LU; i++)
+		ATF_REQUIRE(!dev->lus[i].present ||
+		    !pthread_mutex_isowned_np(&dev->units[i].mtx));
+	for (i = 0; i < UFS_NUM_WLU; i++)
+		ATF_REQUIRE(!pthread_mutex_isowned_np(&dev->wlus[i].mtx));
+}
 
 /* libvmmapi */
 
@@ -117,8 +156,8 @@ vm_map_gpa(struct vmctx *ctx, vm_paddr_t gaddr, size_t len)
 	void (*func)(void *);
 	int i, slot;
 
-	func = env.map_func;
-	env.map_func = NULL;
+	check_unlocked();
+	func = atomic_exchange(&env.map_func, NULL);
 	if (func != NULL)
 		func(env.map_arg);
 
@@ -144,8 +183,8 @@ void
 t_on_map(void (*func)(void *), void *arg)
 {
 
-	env.map_func = func;
 	env.map_arg = arg;
+	env.map_func = func;
 }
 
 /* pci_emul.c */
@@ -376,6 +415,8 @@ blockif_open(nvlist_t *nvl, const char *ident)
 	bc->ro = disk->ro || get_config_bool_node_default(nvl, "ro", false);
 	value = get_config_value_node(nvl, "bootindex");
 	bc->bootindex = value != NULL ? atoi(value) : -1;
+	ATF_REQUIRE(strrchr(ident, ':') != NULL);
+	bc->lun = atoi(strrchr(ident, ':') + 1);
 	strlcpy(disk->ident, ident, sizeof(disk->ident));
 	return (bc);
 }
@@ -429,41 +470,98 @@ blockif_candelete(struct blockif_ctxt *bc)
 	return (bc->disk->candelete);
 }
 
-static int
-blk_queue(struct blockif_req *breq)
+/* Checks what block_if.c or the file behind it requires from a request. */
+static void
+blk_check(const struct blockif_ctxt *bc, const struct blockif_req *breq,
+    enum blk_op op)
 {
+	const struct iovec *iov = breq->br_iov;
+	size_t len;
+	int i;
 
-	ATF_REQUIRE(env.nblk < T_MAX_BLK);
-	env.blk[env.nblk++] = breq;
+	check_unlocked();
+	ATF_REQUIRE(breq->br_callback != NULL);
+	ATF_REQUIRE(op == BLK_READ || !bc->ro);
+	if (op == BLK_FLUSH) {
+		ATF_REQUIRE_EQ(0, breq->br_resid);
+		return;
+	}
+	ATF_REQUIRE(op != BLK_DELETE || bc->disk->candelete);
+	ATF_REQUIRE(breq->br_iovcnt > 0 && breq->br_iovcnt <= BLOCKIF_IOV_MAX);
+	len = 0;
+	for (i = 0; i < breq->br_iovcnt; i++) {
+		ATF_REQUIRE(iov[i].iov_len > 0);
+		ATF_REQUIRE(iov[i].iov_base != NULL || op == BLK_DELETE);
+		len += iov[i].iov_len;
+	}
+	ATF_REQUIRE_EQ(len, (size_t)breq->br_resid);
+	ATF_REQUIRE_EQ(0, len % bc->disk->sectsz);
+	ATF_REQUIRE(breq->br_offset >= 0);
+	ATF_REQUIRE_EQ(0, breq->br_offset % bc->disk->sectsz);
+	ATF_REQUIRE(breq->br_offset + (off_t)len <= bc->disk->size);
+}
+
+static int
+blk_queue(struct blockif_ctxt *bc, struct blockif_req *breq, enum blk_op op)
+{
+	int error, i;
+
+	blk_check(bc, breq, op);
+
+	pthread_mutex_lock(&env.blk_mtx);
+	for (i = 0; i < env.nblk; i++)
+		ATF_REQUIRE_MSG(env.blk[i].breq != breq,
+		    "block_if already has this request");
+	error = env.blk_error;
+	env.blk_error = 0;
+	if (error == 0 && bc->nreqs == T_BLK_LIMIT)
+		error = E2BIG;
+	if (error != 0) {
+		pthread_mutex_unlock(&env.blk_mtx);
+		return (error);
+	}
+	bc->nreqs++;
+	env.blk_count++;
+	if (env.blk_sync) {
+		pthread_mutex_unlock(&env.blk_mtx);
+		breq->br_resid = 0;
+		breq->br_callback(breq, 0);
+		pthread_mutex_lock(&env.blk_mtx);
+		bc->nreqs--;
+	} else {
+		ATF_REQUIRE(env.nblk < T_MAX_BLK);
+		env.blk[env.nblk++] = (struct t_blk){ bc, breq, op };
+	}
+	pthread_mutex_unlock(&env.blk_mtx);
 	return (0);
 }
 
 int
-blockif_read(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+blockif_read(struct blockif_ctxt *bc, struct blockif_req *breq)
 {
 
-	return (blk_queue(breq));
+	return (blk_queue(bc, breq, BLK_READ));
 }
 
 int
-blockif_write(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+blockif_write(struct blockif_ctxt *bc, struct blockif_req *breq)
 {
 
-	return (blk_queue(breq));
+	return (blk_queue(bc, breq, BLK_WRITE));
 }
 
 int
-blockif_flush(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+blockif_flush(struct blockif_ctxt *bc, struct blockif_req *breq)
 {
 
-	return (blk_queue(breq));
+	return (blk_queue(bc, breq, BLK_FLUSH));
 }
 
 int
-blockif_delete(struct blockif_ctxt *bc __unused, struct blockif_req *breq)
+blockif_delete(struct blockif_ctxt *bc, struct blockif_req *breq)
 {
 
-	return (blk_queue(breq));
+	return (blk_queue(bc, breq, BLK_DELETE));
 }
 
 int
@@ -477,29 +575,99 @@ blockif_close(struct blockif_ctxt *bc)
 int
 blk_npending(void)
 {
+	int n;
 
-	return (env.nblk);
+	pthread_mutex_lock(&env.blk_mtx);
+	n = env.nblk;
+	pthread_mutex_unlock(&env.blk_mtx);
+	return (n);
+}
+
+int
+blk_count(void)
+{
+	int n;
+
+	pthread_mutex_lock(&env.blk_mtx);
+	n = env.blk_count;
+	env.blk_count = 0;
+	pthread_mutex_unlock(&env.blk_mtx);
+	return (n);
+}
+
+static struct t_blk
+blk_get(int i)
+{
+	struct t_blk blk;
+
+	pthread_mutex_lock(&env.blk_mtx);
+	ATF_REQUIRE_MSG(i >= 0 && i < env.nblk, "block_if has no request %d",
+	    i);
+	blk = env.blk[i];
+	pthread_mutex_unlock(&env.blk_mtx);
+	return (blk);
 }
 
 struct blockif_req *
 blk_req(int i)
 {
 
-	ATF_REQUIRE(i >= 0 && i < env.nblk);
-	return (env.blk[i]);
+	return (blk_get(i).breq);
+}
+
+enum blk_op
+blk_op(int i)
+{
+
+	return (blk_get(i).op);
+}
+
+int
+blk_lun(int i)
+{
+
+	return (blk_get(i).bc->lun);
 }
 
 void
 blk_done(int i, int err, ssize_t resid)
 {
-	struct blockif_req *breq;
+	struct t_blk blk;
 
-	breq = blk_req(i);
+	pthread_mutex_lock(&env.blk_mtx);
+	ATF_REQUIRE_MSG(i >= 0 && i < env.nblk, "block_if has no request %d",
+	    i);
+	blk = env.blk[i];
 	env.nblk--;
 	memmove(&env.blk[i], &env.blk[i + 1],
 	    (env.nblk - i) * sizeof(env.blk[0]));
-	breq->br_resid = resid;
-	breq->br_callback(breq, err);
+	pthread_mutex_unlock(&env.blk_mtx);
+
+	blk.breq->br_resid = resid;
+	blk.breq->br_callback(blk.breq, err);
+
+	/* As block_if.c, which frees its slot after the callback. */
+	pthread_mutex_lock(&env.blk_mtx);
+	blk.bc->nreqs--;
+	pthread_mutex_unlock(&env.blk_mtx);
+}
+
+void
+blk_fail(int err)
+{
+
+	pthread_mutex_lock(&env.blk_mtx);
+	env.blk_error = err;
+	pthread_mutex_unlock(&env.blk_mtx);
+}
+
+void
+blk_sync(bool sync)
+{
+
+	pthread_mutex_lock(&env.blk_mtx);
+	env.blk_sync = sync;
+	pthread_mutex_unlock(&env.blk_mtx);
 }
 
 /* mevent.c, timers only */

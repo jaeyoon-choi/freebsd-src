@@ -1245,6 +1245,9 @@ package cannot boot from a UFS disk.
 cannot boot from a disk that was partitioned with a sector size of 4096 bytes
 either.
 .Pp
+The SCSI command FORMAT UNIT writes zeros to the whole backing store,
+so a sparse file can then use its full size on the host.
+.Pp
 The device does not support firmware updates, purge, or the commands of the
 replay protected memory block (RPMB) well-known logical unit.
 Mode pages and device settings that a guest saves are lost when

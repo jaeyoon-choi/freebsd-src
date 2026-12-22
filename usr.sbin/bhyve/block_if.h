@@ -49,10 +49,12 @@ extern const struct config_option_set blockif_config_option_set;
 /*
  * BLOCKIF_IOV_MAX is the maximum number of scatter/gather entries in
  * a single request.  BLOCKIF_RING_MAX is the maxmimum number of
- * pending requests that can be queued.
+ * pending requests that can be queued.  BLOCKIF_NUMTHR is the number of
+ * threads for each device, which limits how many requests run at a time.
  */
 #define	BLOCKIF_IOV_MAX		128	/* not practical to be IOV_MAX */
 #define	BLOCKIF_RING_MAX	128
+#define	BLOCKIF_NUMTHR		8
 
 struct blockif_req {
 	int		br_iovcnt;

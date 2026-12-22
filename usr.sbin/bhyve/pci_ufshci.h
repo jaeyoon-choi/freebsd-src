@@ -12,6 +12,7 @@
 
 #include <sys/types.h>
 #include <sys/nv.h>
+#include <sys/queue.h>
 #include <sys/uio.h>
 
 #include <pthread.h>
@@ -30,6 +31,8 @@
 #define	UFS_NUM_WLU		4
 #define	UFS_BLOCK_SIZE		4096
 #define	UFS_UPIU_SIZE		32	/* a UPIU without a data segment */
+/* More requests than this would only wait in block_if. */
+#define	UFS_LU_INFLIGHT		BLOCKIF_NUMTHR
 
 /* INQUIRY and the string descriptors must report the same names. */
 #define	UFS_VENDOR		"BHYVE"
@@ -60,6 +63,8 @@ struct ufs_mode_pages {
 	struct scsi_control_page	control;
 };
 
+TAILQ_HEAD(ufs_task_list, ufs_task);
+
 /* An LU that is present, or a well-known LU */
 struct ufs_lu {
 	uint8_t			lun;	/* as in a UPIU */
@@ -70,12 +75,21 @@ struct ufs_lu {
 
 	/*
 	 * Protects the rest.  Taken after the device lock, never held while
-	 * the controller or block_if is called.
+	 * the controller or block_if is called.  Several of them are taken in
+	 * the order of the LU numbers.
 	 */
 	pthread_mutex_t		mtx;
 	bool			ua;	/* power on or reset not reported */
 	struct ufs_mode_pages	mode;
 	struct ufs_mode_pages	mode_saved;
+	/*
+	 * A task leaves running before the guest can see its response, and
+	 * nrunning and nexclusive after that.
+	 */
+	struct ufs_task_list	waiting;	/* Head of Queue first */
+	struct ufs_task_list	running;
+	int			nrunning;	/* up to UFS_LU_INFLIGHT */
+	int			nexclusive;	/* those that are not Simple */
 };
 
 struct ufs_dev {
@@ -115,13 +129,44 @@ struct ufs_seg {
 	uint32_t	len;
 };
 
+/* What a SCSI command does with t->total bytes from t->lba on */
+enum ufs_io {
+	UFS_IO_NONE,
+	UFS_IO_READ,
+	UFS_IO_WRITE,
+	UFS_IO_VERIFY,		/* reads, but moves nothing to the guest */
+	UFS_IO_UNMAP,
+	UFS_IO_FORMAT,		/* writes zeros to all of the LUs in luns */
+};
+
 struct ufs_task {
+	TAILQ_ENTRY(ufs_task) link;	/* owned by the device layer */
 	uint8_t		req[UFSHCI_UTP_XFER_REQ_SIZE];
 	uint8_t		resp[UFSHCI_UTP_XFER_RESP_SIZE];
 	uint16_t	resp_len;
 	enum ufs_outcome outcome;
 	uint8_t		ocs;
+	struct blockif_req breq;
 	uint8_t		*bounce;	/* UFS_BLOCK_SIZE bytes */
+
+	/* SCSI private */
+	struct ufs_dev	*dev;
+	struct ufs_lu	*lu;
+	uint8_t		attr;		/* UFS_ATTR_* */
+	uint64_t	lba;		/* the range in the CDB */
+	uint32_t	blocks;
+	enum ufs_io	io;
+	struct blockif_ctxt *bc;	/* disk of the block_if requests */
+	uint8_t		luns;		/* a bit for each LU left to format */
+	bool		flush_first;	/* a flush before the data */
+	bool		flush_last;	/* a flush after the data */
+	bool		bounced;	/* the request uses bounce */
+	uint64_t	total;		/* bytes to move */
+	uint64_t	done;		/* bytes moved */
+	uint64_t	len;		/* of the block_if request, 0: flush */
+	/* These two are under lu->mtx. */
+	uint64_t	end_lba;	/* where it ends on lu->bc, or 0 */
+	bool		released;	/* a request up to lba has ended */
 
 	/* Controller private */
 	struct ufshci_utp_xfer_req_desc utrd;	/* copy of the guest's */
@@ -180,6 +225,8 @@ void	ufs_query_reset(struct ufs_dev *);
 void	ufs_scsi_init(struct ufs_dev *);
 int	ufs_scsi_add_lu(struct ufs_dev *, int lun, nvlist_t *);
 void	ufs_scsi_submit(struct ufs_dev *, struct ufs_task *);
+/* Whether an LU has a command that is not answered.  Takes the LU locks. */
+bool	ufs_scsi_busy(struct ufs_dev *);
 
 /* Device layer, called by query and SCSI. */
 /* Starts a response UPIU that has no data segment. */

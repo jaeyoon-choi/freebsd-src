@@ -31,7 +31,20 @@
 /* Block limits of UNMAP.  blockif_delete() takes one range. */
 #define	UFS_UNMAP_MAX_BLOCKS	1048576
 #define	UFS_UNMAP_MAX_DESCS	1
+/*
+ * The most that one block_if request of an UNMAP deletes, 32 MiB.  A reset
+ * waits for running requests, and the FreeBSD driver gives up after 2 seconds.
+ */
+#define	UFS_UNMAP_IO_SIZE	(8192 * UFS_BLOCK_SIZE)
 
+#define	UFS_GROUP_NUMBER_MASK	0x1f
+#define	UFS_GROUP_SYSTEM_DATA	0x10	/* only for writes */
+#define	UFS_PRE_FETCH_10	0x34
+
+/* Task attributes, UFS 2.2 table 10-7 */
+#define	UFS_ATTR_SIMPLE		0
+#define	UFS_ATTR_ORDERED	1
+#define	UFS_ATTR_HEAD_OF_QUEUE	2
 
 /* DEVICE SPECIFIC PARAMETER of the mode parameter header */
 #define	UFS_MODE_WP		0x80
@@ -62,6 +75,7 @@ _Static_assert(sizeof(struct ufs_mode_pages) ==
     sizeof(struct scsi_da_rw_recovery_page) +
     sizeof(struct scsi_caching_page) + sizeof(struct scsi_control_page),
     "the mode pages must follow each other without padding");
+_Static_assert(UFS_MAX_LU <= 8, "ufs_task.luns has too few bits");
 
 /* UFS 2.2 tables 11-63, 11-65 and 11-67 */
 static const struct ufs_mode_pages ufs_mode_default = {
@@ -113,6 +127,8 @@ ufs_scsi_init_lu(struct ufs_lu *lu, uint8_t lun, uint8_t kind,
 	lu->ua = true;
 	lu->mode = ufs_mode_default;
 	lu->mode_saved = ufs_mode_default;
+	TAILQ_INIT(&lu->waiting);
+	TAILQ_INIT(&lu->running);
 }
 
 void
@@ -256,13 +272,10 @@ ufs_scsi_bad_cdb(struct ufs_task *t)
 
 /* Returns false after an error, which has then replaced the response. */
 static bool
-ufs_scsi_copy(struct ufs_dev *dev, struct ufs_task *t, void *buf, uint32_t len,
-    bool to_guest)
+ufs_scsi_xfer_ok(struct ufs_task *t, enum ufs_xfer error)
 {
 
-	if (len == 0)
-		return (true);
-	switch (ufshci_task_copy(dev->sc, t, buf, len, to_guest)) {
+	switch (error) {
 	case UFS_XFER_OK:
 		return (true);
 	case UFS_XFER_BAD_PRDT:
@@ -278,6 +291,16 @@ ufs_scsi_copy(struct ufs_dev *dev, struct ufs_task *t, void *buf, uint32_t len,
 		break;
 	}
 	return (false);
+}
+
+/* As ufs_scsi_xfer_ok() */
+static bool
+ufs_scsi_copy(struct ufs_dev *dev, struct ufs_task *t, void *buf, uint32_t len,
+    bool to_guest)
+{
+
+	return (len == 0 || ufs_scsi_xfer_ok(t,
+	    ufshci_task_copy(dev->sc, t, buf, len, to_guest)));
 }
 
 /* Ends a command that returns len bytes.  alloc is its allocation length. */
@@ -343,6 +366,19 @@ ufs_scsi_write_protected(struct ufs_lu *lu)
 	wp = ufs_scsi_write_protected_locked(lu);
 	pthread_mutex_unlock(&lu->mtx);
 	return (wp);
+}
+
+/* Returns false when the command has ended, because the medium is too small. */
+static bool
+ufs_scsi_check_range(const struct ufs_lu *lu, struct ufs_task *t, uint64_t lba,
+    uint32_t blocks)
+{
+
+	if (blocks <= lu->info->blocks && lba <= lu->info->blocks - blocks)
+		return (true);
+	/* LOGICAL BLOCK ADDRESS OUT OF RANGE */
+	ufs_scsi_check(t, SSD_KEY_ILLEGAL_REQUEST, 0x21, 0x00);
+	return (false);
 }
 
 /*
@@ -693,6 +729,18 @@ ufs_scsi_mode_apply(struct ufs_mode_pages *pages, const uint8_t *list,
 	return (0);
 }
 
+/*
+ * Whether written data must be on the medium: with WCE 0, UFS 2.2 section
+ * 11.4.2.3.1, and with SWP 1, section 11.4.2.1.1.
+ */
+static bool
+ufs_scsi_write_through(const struct ufs_mode_pages *mode)
+{
+
+	return ((mode->caching.flags1 & SCP_WCE) == 0 ||
+	    (mode->control.eca_and_aen & SCP_SWP) != 0);
+}
+
 /* UFS 2.2 section 11.3.3.  The saved values last as long as bhyve runs. */
 static void
 ufs_scsi_mode_select(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
@@ -714,6 +762,8 @@ ufs_scsi_mode_select(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 	pages = lu->mode;
 	asc = len == 0 ? 0 : ufs_scsi_mode_apply(&pages, t->bounce, len);
 	if (asc == 0) {
+		/* Also without a change: an earlier flush may have failed. */
+		t->flush_last = !lu->info->ro && ufs_scsi_write_through(&pages);
 		lu->mode = pages;
 		if ((cdb->byte2 & SMS_SP) != 0)
 			lu->mode_saved = pages;
@@ -762,14 +812,40 @@ ufs_scsi_write_buffer(struct ufs_dev *dev, struct ufs_lu *lu __unused,
 }
 
 /*
+ * Whether one of the LUs is write protected.  All locks are held at once, so
+ * that no MODE SELECT comes between the checks of two LUs.
+ */
+static bool
+ufs_scsi_any_write_protected(struct ufs_dev *dev, uint8_t luns)
+{
+	struct ufs_lu *lu;
+	bool wp;
+	int i;
+
+	for (i = 0; i < UFS_MAX_LU; i++)
+		if ((luns & (1u << i)) != 0)
+			pthread_mutex_lock(&dev->units[i].mtx);
+	wp = false;
+	for (i = 0; i < UFS_MAX_LU; i++) {
+		if ((luns & (1u << i)) == 0)
+			continue;
+		lu = &dev->units[i];
+		if (ufs_scsi_write_protected_locked(lu))
+			wp = true;
+		pthread_mutex_unlock(&lu->mtx);
+	}
+	return (wp);
+}
+
+/*
  * Checks a FORMAT UNIT and returns a bit for each LU to format.  0 means that
  * the command has ended with an error.
  */
-static uint32_t
+static uint8_t
 ufs_scsi_format_luns(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 {
 	const struct scsi_format_unit *cdb = ufs_scsi_cdb(t);
-	uint32_t luns;
+	uint8_t luns;
 	int i;
 
 	/* UFS 2.2 section 12.2.3.4: no parameter list and no vendor bits */
@@ -785,13 +861,10 @@ ufs_scsi_format_luns(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 		for (i = 0; i < UFS_MAX_LU; i++)
 			if (ufs_dev_lu_info(dev, i)->present)
 				luns |= 1u << i;
-	for (i = 0; i < UFS_MAX_LU; i++) {
-		if ((luns & (1u << i)) != 0 &&
-		    ufs_scsi_write_protected(&dev->units[i])) {
-			/* WRITE PROTECTED */
-			ufs_scsi_check(t, SSD_KEY_DATA_PROTECT, 0x27, 0x00);
-			return (0);
-		}
+	if (ufs_scsi_any_write_protected(dev, luns)) {
+		/* WRITE PROTECTED */
+		ufs_scsi_check(t, SSD_KEY_DATA_PROTECT, 0x27, 0x00);
+		return (0);
 	}
 	return (luns);
 }
@@ -801,28 +874,234 @@ static void
 ufs_scsi_format_unit(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 {
 
-	if (ufs_scsi_format_luns(dev, lu, t) == 0)
+	t->luns = ufs_scsi_format_luns(dev, lu, t);
+	if (t->luns == 0)
 		return;
-	/* Nothing can write the zeros yet: FORMAT COMMAND FAILED */
-	ufs_scsi_check(t, SSD_KEY_MEDIUM_ERROR, 0x31, 0x01);
+	/* TPRZ is 0, so UNMAP does not promise zeros. */
+	memset(t->bounce, 0, UFS_BLOCK_SIZE);
+	t->io = UFS_IO_FORMAT;
+}
+
+/* Selects the LU that a format writes next, if one is left. */
+static void
+ufs_scsi_format_next(struct ufs_dev *dev, struct ufs_task *t)
+{
+	const struct ufs_lu *lu;
+
+	if (t->luns == 0)
+		return;
+	lu = &dev->units[ffs(t->luns) - 1];
+	t->luns &= t->luns - 1;
+	t->bc = lu->bc;
+	t->total = lu->info->blocks * UFS_BLOCK_SIZE;
+	t->done = 0;
+	t->flush_last = true;
+}
+
+/* UFS 2.2 sections 11.3.5 to 11.3.7 and 11.3.14 to 11.3.16 */
+static void
+ufs_scsi_rw(struct ufs_lu *lu, struct ufs_task *t, enum ufs_io io)
+{
+	const uint8_t *cdb = ufs_scsi_cdb(t);
+	uint32_t edtl, len;
+	uint8_t group;
+	bool fua, rcd;
+
+	if (!ufs_scsi_check_range(lu, t, t->lba, t->blocks))
+		return;
+	group = 0;
+	fua = false;
+	switch (cdb[0]) {
+	case READ_10:
+	case WRITE_10:
+		group = cdb[6] & UFS_GROUP_NUMBER_MASK;
+		fua = (cdb[1] & SRW10_FUA) != 0;
+		break;
+	case READ_16:
+	case WRITE_16:
+		group = cdb[14] & UFS_GROUP_NUMBER_MASK;
+		fua = (cdb[1] & SRW16_FUA) != 0;
+		break;
+	}
+	/* The Expected Data Transfer Length has 32 bits. */
+	if (group > UFS_GROUP_SYSTEM_DATA ||
+	    (group == UFS_GROUP_SYSTEM_DATA && io == UFS_IO_READ) ||
+	    t->blocks > UINT32_MAX / UFS_BLOCK_SIZE) {
+		ufs_scsi_bad_cdb(t);
+		return;
+	}
+	len = t->blocks * UFS_BLOCK_SIZE;
+
+	if (io == UFS_IO_READ) {
+		edtl = ufs_scsi_edtl(t, UFSHCI_OPERATIONAL_FLAG_R);
+		ufs_scsi_residual(t, edtl, len);
+		pthread_mutex_lock(&lu->mtx);
+		rcd = (lu->mode.caching.flags1 & SCP_RCD) != 0;
+		pthread_mutex_unlock(&lu->mtx);
+		t->total = MIN(len, edtl);
+		t->flush_first = (fua || rcd) && t->total != 0 && !lu->info->ro;
+	} else {
+		if (ufs_scsi_write_protected(lu)) {
+			/* WRITE PROTECTED */
+			ufs_scsi_check(t, SSD_KEY_DATA_PROTECT, 0x27, 0x00);
+			return;
+		}
+		edtl = ufs_scsi_edtl(t, UFSHCI_OPERATIONAL_FLAG_W);
+		ufs_scsi_residual(t, edtl, len);
+		if (edtl < len) {
+			ufs_scsi_bad_cdb(t);
+			return;
+		}
+		t->total = len;
+		t->flush_last = fua && len != 0;
+	}
+	t->io = io;
+}
+
+static void
+ufs_scsi_read(struct ufs_dev *dev __unused, struct ufs_lu *lu,
+    struct ufs_task *t)
+{
+
+	ufs_scsi_rw(lu, t, UFS_IO_READ);
+}
+
+static void
+ufs_scsi_write(struct ufs_dev *dev __unused, struct ufs_lu *lu,
+    struct ufs_task *t)
+{
+
+	ufs_scsi_rw(lu, t, UFS_IO_WRITE);
+}
+
+/* UFS 2.2 section 11.3.13 */
+static void
+ufs_scsi_verify(struct ufs_dev *dev __unused, struct ufs_lu *lu,
+    struct ufs_task *t)
+{
+	const struct scsi_verify_10 *cdb = ufs_scsi_cdb(t);
+
+	if ((cdb->byte2 & SVFY_BYTCHK) != 0) {
+		ufs_scsi_bad_cdb(t);
+		return;
+	}
+	if (!ufs_scsi_check_range(lu, t, t->lba, t->blocks))
+		return;
+	t->io = UFS_IO_VERIFY;
+	t->total = (uint64_t)t->blocks * UFS_BLOCK_SIZE;
+	t->flush_first = t->total != 0 && !lu->info->ro;
+}
+
+/* UFS 2.2 section 11.3.19.  The host decides what it caches. */
+static void
+ufs_scsi_pre_fetch(struct ufs_dev *dev __unused, struct ufs_lu *lu,
+    struct ufs_task *t)
+{
+
+	/* A length of 0 means all blocks from the LBA on. */
+	(void)ufs_scsi_check_range(lu, t, t->lba, MAX(t->blocks, 1));
+}
+
+/* UFS 2.2 section 11.3.24.  A flush always covers the whole LU. */
+static void
+ufs_scsi_sync_cache(struct ufs_dev *dev __unused, struct ufs_lu *lu,
+    struct ufs_task *t)
+{
+	const struct scsi_sync_cache *cdb = ufs_scsi_cdb(t);
+
+	if ((cdb->byte2 & SSC_IMMED) != 0) {
+		ufs_scsi_bad_cdb(t);
+		return;
+	}
+	/* A length of 0 means all blocks from the LBA on. */
+	if (ufs_scsi_check_range(lu, t, t->lba, MAX(t->blocks, 1)))
+		t->flush_last = !lu->info->ro;
+}
+
+/* UFS 2.2 section 11.3.26 */
+static void
+ufs_scsi_unmap(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
+{
+	const struct scsi_unmap *cdb = ufs_scsi_cdb(t);
+	const struct scsi_unmap_header *header = (const void *)t->bounce;
+	const struct scsi_unmap_desc *desc = (const void *)&header[1];
+	uint32_t blocks, descs_len, len;
+	uint64_t lba;
+
+	if (!lu->info->unmap) {
+		/* INVALID COMMAND OPERATION CODE */
+		ufs_scsi_check(t, SSD_KEY_ILLEGAL_REQUEST, 0x20, 0x00);
+		return;
+	}
+	if ((cdb->byte2 & SU_ANCHOR) != 0) {
+		ufs_scsi_bad_cdb(t);
+		return;
+	}
+	if (ufs_scsi_write_protected(lu)) {
+		/* WRITE PROTECTED */
+		ufs_scsi_check(t, SSD_KEY_DATA_PROTECT, 0x27, 0x00);
+		return;
+	}
+	len = scsi_2btoul(cdb->length);
+	if (len == 0)
+		return;
+	/* The model uses no more than one descriptor. */
+	if (!ufs_scsi_data_out(dev, t, MIN(len, UFS_BLOCK_SIZE)))
+		return;
+	if (len < sizeof(*header) ||
+	    scsi_2btoul(header->desc_length) > len - sizeof(*header)) {
+		/* PARAMETER LIST LENGTH ERROR */
+		ufs_scsi_check(t, SSD_KEY_ILLEGAL_REQUEST, 0x1a, 0x00);
+		return;
+	}
+	descs_len = scsi_2btoul(header->desc_length);
+	if (descs_len < sizeof(*desc))
+		return;
+	lba = be64dec(desc->lba);
+	blocks = be32dec(desc->length);
+	if (descs_len / sizeof(*desc) > UFS_UNMAP_MAX_DESCS ||
+	    blocks > UFS_UNMAP_MAX_BLOCKS) {
+		/* INVALID FIELD IN PARAMETER LIST */
+		ufs_scsi_check(t, SSD_KEY_ILLEGAL_REQUEST, 0x26, 0x00);
+		return;
+	}
+	if (!ufs_scsi_check_range(lu, t, lba, blocks))
+		return;
+	t->io = UFS_IO_UNMAP;
+	t->lba = lba;
+	t->total = (uint64_t)blocks * UFS_BLOCK_SIZE;
 }
 
 static const struct ufs_scsi_cmd {
 	uint8_t	opcode;
 	uint8_t	kinds;		/* of LU, UFS 2.2 table 10-59 */
 	bool	ignores_ua;	/* runs with a unit attention pending */
+	/* Ends the command, or sets what ufs_scsi_io() has to do. */
 	void	(*exec)(struct ufs_dev *, struct ufs_lu *, struct ufs_task *);
 } ufs_scsi_cmds[] = {
 	{ TEST_UNIT_READY, UFS_LU_ANY, false, ufs_scsi_test_unit_ready },
 	{ REQUEST_SENSE, UFS_LU_ANY, true, ufs_scsi_request_sense },
 	{ FORMAT_UNIT, UFS_LU_DISK | UFS_LU_DEVICE, false,
 	    ufs_scsi_format_unit },
+	{ READ_6, UFS_LU_DISK, false, ufs_scsi_read },
+	{ READ_6, UFS_LU_BOOT, false, ufs_scsi_test_unit_ready },
+	{ WRITE_6, UFS_LU_DISK, false, ufs_scsi_write },
 	{ INQUIRY, UFS_LU_ANY, true, ufs_scsi_inquiry },
 	{ SEND_DIAGNOSTIC, UFS_LU_DISK, false, ufs_scsi_send_diagnostic },
 	{ READ_CAPACITY, UFS_LU_DISK, false, ufs_scsi_read_capacity_10 },
+	{ READ_10, UFS_LU_DISK, false, ufs_scsi_read },
+	{ READ_10, UFS_LU_BOOT, false, ufs_scsi_test_unit_ready },
+	{ WRITE_10, UFS_LU_DISK, false, ufs_scsi_write },
+	{ VERIFY_10, UFS_LU_DISK, false, ufs_scsi_verify },
+	{ UFS_PRE_FETCH_10, UFS_LU_DISK, false, ufs_scsi_pre_fetch },
+	{ SYNCHRONIZE_CACHE, UFS_LU_DISK, false, ufs_scsi_sync_cache },
 	{ WRITE_BUFFER, UFS_LU_DISK, false, ufs_scsi_write_buffer },
+	{ UNMAP, UFS_LU_DISK, false, ufs_scsi_unmap },
 	{ MODE_SELECT_10, UFS_LU_DISK, false, ufs_scsi_mode_select },
 	{ MODE_SENSE_10, UFS_LU_DISK, false, ufs_scsi_mode_sense },
+	{ READ_16, UFS_LU_DISK, false, ufs_scsi_read },
+	{ READ_16, UFS_LU_BOOT, false, ufs_scsi_test_unit_ready },
+	{ WRITE_16, UFS_LU_DISK, false, ufs_scsi_write },
 	{ SERVICE_ACTION_IN, UFS_LU_DISK, false, ufs_scsi_read_capacity_16 },
 	{ REPORT_LUNS, UFS_LU_DISK | UFS_LU_REPORT_LUNS, true,
 	    ufs_scsi_report_luns },
@@ -858,34 +1137,13 @@ ufs_scsi_exec_absent(struct ufs_dev *dev, struct ufs_task *t, uint8_t lun,
 }
 
 static void
-ufs_scsi_exec(struct ufs_dev *dev, struct ufs_task *t)
+ufs_scsi_exec(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 {
-	const struct ufshci_upiu_header *req = (const void *)t->req;
 	const struct ufs_scsi_cmd *cmd;
-	struct ufshci_upiu_header *resp;
-	struct ufs_lu *lu;
 	uint8_t opcode;
 	size_t i;
 
-	resp = ufs_dev_response(t, UFSHCI_UPIU_TRANSACTION_CODE_RESPONSE);
-	resp->lun = req->lun;
-	resp->iid = req->iid;
-	resp->cmd_set_type = req->cmd_set_type;
-	if (req->cmd_set_type != UFSHCI_COMMAND_SET_TYPE_SCSI) {
-		/* UFS 2.2 section 10.7.10: a response without data */
-		resp->response = UFSHCI_RESPONSE_CODE_TARGET_FAILURE;
-		return;
-	}
-	/* Right for a command that transfers no data */
-	ufs_scsi_residual(t, ufs_scsi_edtl(t, UFSHCI_OPERATIONAL_FLAG_R |
-	    UFSHCI_OPERATIONAL_FLAG_W), 0);
-
 	opcode = *(const uint8_t *)ufs_scsi_cdb(t);
-	lu = ufs_scsi_find_lu(dev, req->lun);
-	if (lu == NULL) {
-		ufs_scsi_exec_absent(dev, t, req->lun, opcode);
-		return;
-	}
 	for (i = 0; i < nitems(ufs_scsi_cmds); i++) {
 		cmd = &ufs_scsi_cmds[i];
 		if (cmd->opcode == opcode && (cmd->kinds & lu->kind) != 0)
@@ -904,10 +1162,404 @@ ufs_scsi_exec(struct ufs_dev *dev, struct ufs_task *t)
 	cmd->exec(dev, lu, t);
 }
 
+/*
+ * The queues.  A task in lu->running has one owner at a time: the thread that
+ * runs it, or block_if while it has a request.  Only the owner may touch it,
+ * except for link and end_lba, which lu->mtx protects.
+ */
+
+/* Turns the response into the error of the block_if request that failed. */
+static void
+ufs_scsi_io_failed(struct ufs_task *t)
+{
+
+	if (t->io == UFS_IO_READ || t->io == UFS_IO_WRITE)
+		ufs_scsi_residual(t, ufs_scsi_edtl(t, t->io == UFS_IO_READ ?
+		    UFSHCI_OPERATIONAL_FLAG_R : UFSHCI_OPERATIONAL_FLAG_W),
+		    t->done);
+	if (t->len != 0 && (t->io == UFS_IO_READ || t->io == UFS_IO_VERIFY))
+		/* UNRECOVERED READ ERROR */
+		ufs_scsi_check(t, SSD_KEY_MEDIUM_ERROR, 0x11, 0x00);
+	else	/* WRITE ERROR */
+		ufs_scsi_check(t, SSD_KEY_MEDIUM_ERROR, 0x0c, 0x00);
+}
+
+/*
+ * Sets the buffers and the length of the next request, which is not a flush.
+ * Returns false when the command has ended.
+ */
+static bool
+ufs_scsi_io_buffers(struct ufs_dev *dev, struct ufs_task *t)
+{
+	struct blockif_req *br = &t->breq;
+	uint64_t left;
+	size_t len;
+	int i;
+
+	left = t->total - t->done;
+	t->bounced = false;
+	switch (t->io) {
+	case UFS_IO_READ:
+	case UFS_IO_WRITE:
+		len = 0;
+		if (left >= UFS_BLOCK_SIZE && !ufs_scsi_xfer_ok(t,
+		    ufshci_task_iov(dev->sc, t, rounddown(left, UFS_BLOCK_SIZE),
+		    br->br_iov, &br->br_iovcnt, &len)))
+			return (false);
+		if (len != 0)
+			break;
+		/* Either the PRDT or the end of a read splits a block. */
+		if (t->io == UFS_IO_WRITE &&
+		    !ufs_scsi_copy(dev, t, t->bounce, UFS_BLOCK_SIZE, false))
+			return (false);
+		t->bounced = true;
+		len = UFS_BLOCK_SIZE;
+		br->br_iov[0].iov_base = t->bounce;
+		br->br_iov[0].iov_len = len;
+		br->br_iovcnt = 1;
+		break;
+	case UFS_IO_VERIFY:
+	case UFS_IO_FORMAT:
+		br->br_iovcnt = MIN(left / UFS_BLOCK_SIZE, BLOCKIF_IOV_MAX);
+		for (i = 0; i < br->br_iovcnt; i++) {
+			br->br_iov[i].iov_base = t->bounce;
+			br->br_iov[i].iov_len = UFS_BLOCK_SIZE;
+		}
+		len = (size_t)br->br_iovcnt * UFS_BLOCK_SIZE;
+		break;
+	case UFS_IO_UNMAP:
+		/*
+		 * Ends at a multiple of the largest size, so that two requests
+		 * do not share a block of the host file system.
+		 */
+		len = MIN(left, UFS_UNMAP_IO_SIZE -
+		    (t->lba * UFS_BLOCK_SIZE + t->done) % UFS_UNMAP_IO_SIZE);
+		/* block_if gets the end of a range from the entries. */
+		br->br_iov[0].iov_base = NULL;
+		br->br_iov[0].iov_len = len;
+		br->br_iovcnt = 1;
+		break;
+	case UFS_IO_NONE:	/* total is 0 */
+		return (false);
+	}
+	t->len = len;
+	return (true);
+}
+
+static void	ufs_scsi_io_done(struct blockif_req *, int);
+
+/*
+ * Starts the next block_if request.  Returns true when the command has ended.
+ * Otherwise ufs_scsi_io_done() goes on and may already have ended the task.
+ */
+static bool
+ufs_scsi_io(struct ufs_dev *dev, struct ufs_task *t)
+{
+	struct blockif_req *br = &t->breq;
+	struct ufs_lu *lu = t->lu;
+	uint64_t lba;
+	int error;
+
+	br->br_callback = ufs_scsi_io_done;
+	br->br_param = t;
+	if (t->io == UFS_IO_FORMAT && t->done == t->total && !t->flush_last)
+		ufs_scsi_format_next(dev, t);
+	if (t->flush_first || t->done == t->total) {
+		if (!t->flush_first && !t->flush_last)
+			return (true);
+		if (t->flush_first)
+			t->flush_first = false;
+		else
+			t->flush_last = false;
+		t->len = 0;
+		br->br_iovcnt = 0;
+		br->br_offset = 0;
+		br->br_resid = 0;
+		error = blockif_flush(t->bc, br);
+	} else {
+		if (!ufs_scsi_io_buffers(dev, t))
+			return (true);
+		lba = t->lba + t->done / UFS_BLOCK_SIZE;
+		br->br_offset = lba * UFS_BLOCK_SIZE;
+		br->br_resid = t->len;
+		pthread_mutex_lock(&lu->mtx);
+		t->end_lba = t->bc == lu->bc ?
+		    lba + t->len / UFS_BLOCK_SIZE : 0;
+		pthread_mutex_unlock(&lu->mtx);
+		if (t->io == UFS_IO_WRITE || t->io == UFS_IO_FORMAT)
+			error = blockif_write(t->bc, br);
+		else if (t->io == UFS_IO_UNMAP)
+			error = blockif_delete(t->bc, br);
+		else
+			error = blockif_read(t->bc, br);
+	}
+	if (error == 0)
+		return (false);
+	ufs_scsi_io_failed(t);
+	return (true);
+}
+
+/*
+ * Whether a running block_if request ends where the task starts.  block_if
+ * would delay the task, which then counts as running without any progress.
+ * This holds a task for one request at most, as block_if does.
+ */
+static bool
+ufs_scsi_held(const struct ufs_lu *lu, const struct ufs_task *t)
+{
+	const struct ufs_task *r;
+
+	if (t->lba == 0 || t->released)
+		return (false);
+	TAILQ_FOREACH(r, &lu->running, link)
+		if (r->end_lba == t->lba)
+			return (true);
+	return (false);
+}
+
+/* The task to start next or NULL, UFS 2.2 section 10.7.1.1 */
+static struct ufs_task *
+ufs_scsi_next(const struct ufs_lu *lu)
+{
+	const struct ufs_task *first;
+	struct ufs_task *t;
+
+	if (lu->nrunning >= UFS_LU_INFLIGHT)
+		return (NULL);
+	first = TAILQ_FIRST(&lu->waiting);
+	TAILQ_FOREACH(t, &lu->waiting, link) {
+		switch (t->attr) {
+		case UFS_ATTR_HEAD_OF_QUEUE:
+			break;
+		case UFS_ATTR_ORDERED:
+			return (t == first && lu->nrunning == 0 ? t : NULL);
+		default:
+			if (lu->nexclusive != 0 ||
+			    first->attr == UFS_ATTR_HEAD_OF_QUEUE)
+				return (NULL);
+			break;
+		}
+		if (!ufs_scsi_held(lu, t))
+			return (t);
+	}
+	return (NULL);
+}
+
+static void
+ufs_scsi_enqueue(struct ufs_lu *lu, struct ufs_task *t)
+{
+	struct ufs_task *next;
+
+	pthread_mutex_lock(&lu->mtx);
+	next = NULL;
+	if (t->attr == UFS_ATTR_HEAD_OF_QUEUE)
+		TAILQ_FOREACH(next, &lu->waiting, link)
+			if (next->attr != UFS_ATTR_HEAD_OF_QUEUE)
+				break;
+	if (next != NULL)
+		TAILQ_INSERT_BEFORE(next, t, link);
+	else
+		TAILQ_INSERT_TAIL(&lu->waiting, t, link);
+	pthread_mutex_unlock(&lu->mtx);
+}
+
+/* Completes a task.  Afterwards it may belong to a new request. */
+static void
+ufs_scsi_end(struct ufs_dev *dev, struct ufs_task *t)
+{
+	struct ufs_lu *lu = t->lu;
+	const bool exclusive = t->attr != UFS_ATTR_SIMPLE;
+
+	pthread_mutex_lock(&lu->mtx);
+	TAILQ_REMOVE(&lu->running, t, link);
+	pthread_mutex_unlock(&lu->mtx);
+
+	ufshci_task_done(dev->sc, t);
+
+	pthread_mutex_lock(&lu->mtx);
+	lu->nrunning--;
+	if (exclusive)
+		lu->nexclusive--;
+	pthread_mutex_unlock(&lu->mtx);
+}
+
+/* Starts all tasks that can start.  Called after every change of the queue. */
+static void
+ufs_scsi_run(struct ufs_dev *dev, struct ufs_lu *lu)
+{
+	struct ufs_task *t;
+
+	for (;;) {
+		pthread_mutex_lock(&lu->mtx);
+		t = ufs_scsi_next(lu);
+		if (t != NULL) {
+			TAILQ_REMOVE(&lu->waiting, t, link);
+			TAILQ_INSERT_TAIL(&lu->running, t, link);
+			lu->nrunning++;
+			if (t->attr != UFS_ATTR_SIMPLE)
+				lu->nexclusive++;
+		}
+		pthread_mutex_unlock(&lu->mtx);
+		if (t == NULL)
+			return;
+
+		ufs_scsi_exec(dev, lu, t);
+		if (ufs_scsi_io(dev, t))
+			ufs_scsi_end(dev, t);
+	}
+}
+
+/*
+ * Called when all data of a write is written, but not flushed.  Earlier, the
+ * flush of a MODE SELECT that turns WCE off could miss a part of the data.
+ */
+static void
+ufs_scsi_written(struct ufs_lu *lu, struct ufs_task *t)
+{
+
+	pthread_mutex_lock(&lu->mtx);
+	if (ufs_scsi_write_through(&lu->mode))
+		t->flush_last = true;
+	pthread_mutex_unlock(&lu->mtx);
+}
+
+/* The callback of block_if.  The next request may start where br ended. */
+static void
+ufs_scsi_io_done(struct blockif_req *br, int err)
+{
+	struct ufs_task *t = br->br_param;
+	struct ufs_dev *dev = t->dev;
+	struct ufs_lu *lu = t->lu;
+	struct ufs_task *w;
+	uint64_t len;
+	bool ended;
+
+	pthread_mutex_lock(&lu->mtx);
+	TAILQ_FOREACH(w, &lu->waiting, link)
+		if (w->lba == t->end_lba)
+			w->released = true;
+	t->end_lba = 0;
+	pthread_mutex_unlock(&lu->mtx);
+
+	if (err != 0 || br->br_resid != 0) {
+		ufs_scsi_io_failed(t);
+		ended = true;
+	} else {
+		/* A read can end inside the last block. */
+		len = MIN(t->len, t->total - t->done);
+		ended = len != 0 && t->io == UFS_IO_READ && t->bounced &&
+		    !ufs_scsi_copy(dev, t, t->bounce, len, true);
+		if (!ended) {
+			t->done += len;
+			if (len != 0 && t->io == UFS_IO_WRITE &&
+			    t->done == t->total)
+				ufs_scsi_written(lu, t);
+			ended = ufs_scsi_io(dev, t);
+		}
+	}
+	if (ended)
+		ufs_scsi_end(dev, t);
+	ufs_scsi_run(dev, lu);
+}
+
+/* Gets the range of blocks that a CDB has.  Other commands have none. */
+static void
+ufs_scsi_decode_range(struct ufs_task *t)
+{
+	const uint8_t *cdb = ufs_scsi_cdb(t);
+
+	t->lba = 0;
+	t->blocks = 0;
+	switch (cdb[0]) {
+	case READ_6:
+	case WRITE_6:
+		t->lba = scsi_3btoul(&cdb[1]) & (SRW_TOPADDR << 16 | 0xffff);
+		t->blocks = cdb[4] != 0 ? cdb[4] : 256;
+		break;
+	case READ_10:
+	case WRITE_10:
+	case VERIFY_10:
+	case SYNCHRONIZE_CACHE:
+	case UFS_PRE_FETCH_10:
+		t->lba = be32dec(&cdb[2]);
+		t->blocks = be16dec(&cdb[7]);
+		break;
+	case READ_16:
+	case WRITE_16:
+		t->lba = be64dec(&cdb[2]);
+		t->blocks = be32dec(&cdb[10]);
+		break;
+	}
+}
+
 void
 ufs_scsi_submit(struct ufs_dev *dev, struct ufs_task *t)
 {
+	const struct ufshci_upiu_header *req = (const void *)t->req;
+	struct ufshci_upiu_header *resp;
+	struct ufs_lu *lu;
 
-	ufs_scsi_exec(dev, t);
-	ufshci_task_done(dev->sc, t);
+	resp = ufs_dev_response(t, UFSHCI_UPIU_TRANSACTION_CODE_RESPONSE);
+	resp->lun = req->lun;
+	resp->iid = req->iid;
+	resp->cmd_set_type = req->cmd_set_type;
+	if (req->cmd_set_type != UFSHCI_COMMAND_SET_TYPE_SCSI) {
+		/* UFS 2.2 section 10.7.10: a response without data */
+		resp->response = UFSHCI_RESPONSE_CODE_TARGET_FAILURE;
+		ufshci_task_done(dev->sc, t);
+		return;
+	}
+	/* Right for a command that transfers no data */
+	ufs_scsi_residual(t, ufs_scsi_edtl(t, UFSHCI_OPERATIONAL_FLAG_R |
+	    UFSHCI_OPERATIONAL_FLAG_W), 0);
+
+	lu = ufs_scsi_find_lu(dev, req->lun);
+	if (lu == NULL) {
+		ufs_scsi_exec_absent(dev, t, req->lun,
+		    *(const uint8_t *)ufs_scsi_cdb(t));
+		ufshci_task_done(dev->sc, t);
+		return;
+	}
+
+	t->dev = dev;
+	t->lu = lu;
+	t->attr = req->task_attribute;
+	if (t->attr != UFS_ATTR_ORDERED && t->attr != UFS_ATTR_HEAD_OF_QUEUE)
+		t->attr = UFS_ATTR_SIMPLE;
+	t->io = UFS_IO_NONE;
+	t->bc = lu->bc;
+	t->flush_first = false;
+	t->flush_last = false;
+	t->total = 0;
+	t->done = 0;
+	t->end_lba = 0;
+	t->released = false;
+	ufs_scsi_decode_range(t);
+	ufs_scsi_enqueue(lu, t);
+	ufs_scsi_run(dev, lu);
+}
+
+static bool
+ufs_scsi_lu_busy(struct ufs_lu *lu)
+{
+	bool busy;
+
+	pthread_mutex_lock(&lu->mtx);
+	busy = !TAILQ_EMPTY(&lu->waiting) || !TAILQ_EMPTY(&lu->running);
+	pthread_mutex_unlock(&lu->mtx);
+	return (busy);
+}
+
+bool
+ufs_scsi_busy(struct ufs_dev *dev)
+{
+	int i;
+
+	for (i = 0; i < UFS_MAX_LU; i++)
+		if (dev->lus[i].present && ufs_scsi_lu_busy(&dev->units[i]))
+			return (true);
+	for (i = 0; i < UFS_NUM_WLU; i++)
+		if (ufs_scsi_lu_busy(&dev->wlus[i]))
+			return (true);
+	return (false);
 }

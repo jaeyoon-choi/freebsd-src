@@ -65,7 +65,6 @@
 
 #define BLOCKIF_SIG	0xb109b109
 
-#define BLOCKIF_NUMTHR	8
 #define BLOCKIF_MAXREQ	(BLOCKIF_RING_MAX + BLOCKIF_NUMTHR)
 
 static const struct config_option blockif_config_options[] = {
@@ -174,6 +173,7 @@ blockif_enqueue(struct blockif_ctxt *bc, struct blockif_req *breq,
 		off = OFF_MAX;
 	}
 	be->be_block = off;
+	/* ufs_scsi_held() in pci_ufshci_scsi.c depends on this rule. */
 	TAILQ_FOREACH(tbe, &bc->bc_pendq, be_link) {
 		if (tbe->be_block == breq->br_offset)
 			break;

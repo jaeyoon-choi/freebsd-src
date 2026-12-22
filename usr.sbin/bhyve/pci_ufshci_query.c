@@ -31,7 +31,9 @@
 #define	UFS_WRITE_FLAG		(UFS_SET | UFS_CLEAR | UFS_TOGGLE)
 
 #define	UFS_POWER_MODE_ACTIVE	0x11
-#define	UFS_PURGE_FAILED	0x05	/* bPurgeStatus, general failure */
+/* bPurgeStatus */
+#define	UFS_PURGE_QUEUE_BUSY	0x04	/* a logical unit queue is not empty */
+#define	UFS_PURGE_FAILED	0x05	/* general failure */
 
 #define	UFS_NO_HIGH_PRIORITY	0x7f
 #define	UFS_QUEUE_DEPTH		64
@@ -227,10 +229,15 @@ ufs_write_flag(struct ufs_dev *dev, uint8_t idn, bool value)
 		/* The initialization ends at once, which clears the flag. */
 		break;
 	case UFSHCI_FLAG_F_PURGE_ENABLE:
-		/* The data on the host cannot be purged. */
-		if (value)
+		if (!value)
+			break;
+		if (ufs_scsi_busy(dev)) {
 			dev->attrs[UFSHCI_ATTR_B_PURGE_STATUS] =
-			    UFS_PURGE_FAILED;
+			    UFS_PURGE_QUEUE_BUSY;
+			return (UFSHCI_QUERY_RESP_CODE_GENERAL_FAILURE);
+		}
+		/* The data on the host cannot be purged. */
+		dev->attrs[UFSHCI_ATTR_B_PURGE_STATUS] = UFS_PURGE_FAILED;
 		break;
 	default:
 		dev->flags[idn] = value;
@@ -292,6 +299,11 @@ ufs_write_attr(struct ufs_dev *dev, uint8_t idn, uint32_t value)
 		return (UFSHCI_QUERY_RESP_CODE_PARAMETER_ALREADY_WRITTEN);
 	if (value > ufs_attrs[idn].max)
 		return (UFSHCI_QUERY_RESP_CODE_INVALID_VALUE);
+	/* UFS 2.2 table 14-27, note 8 */
+	if ((idn == UFSHCI_ATTR_B_MAX_DATA_IN_SIZE ||
+	    idn == UFSHCI_ATTR_B_MAX_DATA_OUT_SIZE ||
+	    idn == UFSHCI_ATTR_B_MAX_NUM_OF_RTT) && ufs_scsi_busy(dev))
+		return (UFSHCI_QUERY_RESP_CODE_GENERAL_FAILURE);
 	dev->attrs[idn] = value;
 	dev->attrs_written |= 1u << idn;
 	return (UFSHCI_QUERY_RESP_CODE_SUCCESS);
