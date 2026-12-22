@@ -10,7 +10,9 @@
 
 #include <sys/types.h>
 
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include <dev/ufshci/ufshci.h>
@@ -26,6 +28,8 @@
 /* The helpers own guest memory below this address, from tctx.base on. */
 #define	T_DATA		0x400000
 #define	T_SLOTS		32
+#define	T_TM_SLOTS	8
+#define	T_REG(reg)	offsetof(struct ufshci_registers, reg)
 
 struct tctx {
 	struct pci_devinst *pi;	/* MSI-X is on, MSI and INTx are off */
@@ -36,10 +40,11 @@ struct tctx {
 	uint64_t	base;
 	uint8_t		*high;	/* guest memory at T_HIGH */
 	uint8_t		*mem;
-	int		nirqs;
+	atomic_int	nirqs;
 	bool		lintr;
-	int		order[T_SLOTS];
-	int		norder;
+	/* For t_map_order(): the place of a slot from 1 on, or 0 */
+	atomic_int	order[T_SLOTS];
+	atomic_int	norder;
 };
 
 /*
@@ -94,6 +99,7 @@ int	t_map_order(struct tctx *, int slots[], int max);
 void	t_hold(void (*func)(void *), void *arg);
 struct ufs_task *t_held(int i);	/* i-th held task, NULL past the last one */
 struct ufs_dev *t_dev(void);	/* device layer of the last request */
+int	t_nowned(void);		/* requests that the device layer has */
 /* func runs once, when the model next maps guest memory. */
 void	t_on_map(void (*func)(void *), void *arg);
 /*
@@ -108,19 +114,47 @@ void	t_on_done(void (*func)(void *), void *arg);
 void	t_on_cancel(void (*func)(void *), void *arg);
 void	t_on_reset(void (*func)(void *), void *arg);
 int	t_resets(void);			/* of the device, since the last call */
+/*
+ * Whether HCE is read each time the model uses guest memory, which must not
+ * happen after a reset.  This is on at first.  The read takes the lock of the
+ * controller, so it can hide a race from the thread sanitizer.
+ */
+void	t_check_hce(bool on);
+/*
+ * Lets a thread sometimes yield after it unlocks a mutex, so that others run
+ * between two lock sections of the model more often.  A thread that has reset
+ * the device sleeps then, so that the guest can go on before it returns.
+ */
+void	t_yield(bool on);
 int	tm_service(struct tctx *, int slot);	/* -1 before the answer */
 int	t_irqs(struct tctx *);		/* interrupts since the last call */
 bool	t_lintr(struct tctx *);	/* INTx level */
 enum blk_op { BLK_READ, BLK_WRITE, BLK_FLUSH, BLK_DELETE };
+struct t_blk {
+	struct blockif_ctxt *bc;
+	struct blockif_req *breq;
+	enum blk_op	op;
+	int		lun;
+	uint64_t	seq;	/* blk_seq() when block_if got it */
+};
 int	blk_npending(void);		/* requests that block_if has */
 int	blk_count(void);		/* requests since the last call */
 struct blockif_req *blk_req(int i);
 enum blk_op blk_op(int i);
 int	blk_lun(int i);			/* LU whose disk has the request */
 void	blk_done(int i, int err, ssize_t resid);	/* runs the callback */
+/*
+ * The two halves of blk_done(), for tests with several threads.  blk_take()
+ * takes request i modulo their number and returns false when there is none.
+ */
+bool	blk_take(uint32_t i, struct t_blk *);
+void	blk_end(const struct t_blk *, int err, ssize_t resid);
+uint64_t blk_seq(void);			/* requests until now */
 void	blk_fail(int err);			/* refuses the next request */
 /* Requests succeed from now on before block_if returns to the model. */
 void	blk_sync(bool);
+/* The functions below use only timers of this device.  NULL means all. */
+void	timer_select(const struct tctx *);
 void	timer_fire(void);		/* runs the armed mevent timer */
 int	timer_msecs(void);		/* 0 when no timer is armed */
 /* An expiry that was due before the timer was stopped or started again */

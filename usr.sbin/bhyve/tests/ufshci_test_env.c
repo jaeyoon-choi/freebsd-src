@@ -14,15 +14,18 @@
 #include <sys/param.h>
 #include <sys/endian.h>
 #include <sys/linker_set.h>
+#include <sys/mman.h>
 
 #include <atf-c.h>
 #include <errno.h>
 #include <pthread.h>
-#include <pthread_np.h>
+#include <sched.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vmmapi.h>
 
 #include "config.h"
@@ -42,7 +45,6 @@ SET_DECLARE(pci_devemu_set, struct pci_devemu);
 #define	T_MAX_PRDT	\
 	((T_UCD_SIZE - T_PRDT_OFF) / sizeof(struct ufshci_prdt_entry))
 
-#define	T_TM_SLOTS	8
 #define	T_UIC_NO_RESULT	0xff
 
 #define	T_MAX_OWNED	128	/* by the device layer */
@@ -50,8 +52,6 @@ SET_DECLARE(pci_devemu_set, struct pci_devemu);
 #define	T_BLK_LIMIT	(BLOCKIF_RING_MAX + 8)	/* BLOCKIF_MAXREQ */
 #define	T_MAX_DISKS	8
 #define	T_MAX_TIMERS	16
-
-#define	T_REG(reg)	offsetof(struct ufshci_registers, reg)
 
 struct blockif_ctxt {
 	const struct t_disk *disk;
@@ -70,15 +70,10 @@ static struct t_disk default_disk = {
 struct mevent {
 	void		(*func)(int, enum ev_type, void *);
 	void		*param;
-	int		msecs;
-	bool		used;
-	bool		enabled;
-};
-
-struct t_blk {
-	struct blockif_ctxt *bc;
-	struct blockif_req *breq;
-	enum blk_op	op;
+	/* A test can let the timer expire on any thread. */
+	atomic_int	msecs;
+	atomic_bool	used;
+	atomic_bool	enabled;
 };
 
 /* State shared by all devices of one test. */
@@ -90,9 +85,11 @@ static struct {
 	struct t_blk	blk[T_MAX_BLK];
 	int		nblk;
 	int		blk_count;
+	uint64_t	blk_seq;
 	int		blk_error;
 	bool		blk_sync;
 	struct mevent	timers[T_MAX_TIMERS];
+	const struct tctx *timer_owner;	/* see timer_select() */
 	int		timer_starts;
 	bool		timer_fail;
 	bool		hold;
@@ -111,37 +108,112 @@ static struct {
 	_Atomic(void (*)(void *)) reset_func;
 	void		*reset_arg;
 	atomic_int	resets;
-	pthread_mutex_t	owned_mtx;	/* protects owned */
+	/*
+	 * The requests that the device layer has.  An entry with a device is
+	 * in use.  No lock protects this, because a lock would hide races of
+	 * the model from the thread sanitizer.
+	 */
 	struct {
-		const void		*req;
-		const struct ufs_dev	*dev;
+		_Atomic(const struct ufs_dev *)	dev;
+		_Atomic(const void *)		req;
 	} owned[T_MAX_OWNED];
+	atomic_bool	unchecked;	/* see t_check_hce() */
+	atomic_bool	yield;		/* see t_yield() */
 } env = {
 	.next_slot = 4,
 	.blk_mtx = PTHREAD_MUTEX_INITIALIZER,
-	.owned_mtx = PTHREAD_MUTEX_INITIALIZER,
 };
 
 int raw_stdio;
 
+void	__real_atf_tc_fail_requirement(const char *, size_t, const char *, ...);
+void	__wrap_atf_tc_fail_requirement(const char *, size_t, const char *, ...)
+	    __printflike(3, 4);
+int	__real_pthread_mutex_lock(pthread_mutex_t *);
+int	__wrap_pthread_mutex_lock(pthread_mutex_t *);
+int	__real_pthread_mutex_unlock(pthread_mutex_t *);
+int	__wrap_pthread_mutex_unlock(pthread_mutex_t *);
+
+static _Thread_local int nlocks;	/* mutexes that this thread holds */
+static _Thread_local uint32_t yield_rng;
+static _Thread_local bool was_reset;	/* by this thread, and it still runs */
+
 /*
- * The model must not hold a lock of the device layer when it calls block_if or
- * the controller, which maps guest memory in all functions for that layer.
+ * Each failure empties the result file and ends the process.  Only the first
+ * thread that fails may do that, or its reason can get lost.
+ */
+void
+__wrap_atf_tc_fail_requirement(const char *file, size_t line, const char *fmt,
+    ...)
+{
+	static atomic_flag failed = ATOMIC_FLAG_INIT;
+	char reason[1024];
+	va_list ap;
+
+	while (atomic_flag_test_and_set(&failed))
+		pause();
+	va_start(ap, fmt);
+	vsnprintf(reason, sizeof(reason), fmt, ap);
+	va_end(ap);
+	__real_atf_tc_fail_requirement(file, line, "%s", reason);
+}
+
+/* The model ignores these errors, and a default mutex reports them. */
+int
+__wrap_pthread_mutex_lock(pthread_mutex_t *mtx)
+{
+	int error;
+
+	error = __real_pthread_mutex_lock(mtx);
+	ATF_REQUIRE_EQ_MSG(0, error, "lock: %s", strerror(error));
+	nlocks++;
+	return (error);
+}
+
+int
+__wrap_pthread_mutex_unlock(pthread_mutex_t *mtx)
+{
+	int error;
+
+	error = __real_pthread_mutex_unlock(mtx);
+	ATF_REQUIRE_EQ_MSG(0, error, "unlock: %s", strerror(error));
+	nlocks--;
+	if (atomic_load_explicit(&env.yield, memory_order_relaxed)) {
+		yield_rng = yield_rng * 1103515245 + 12345;
+		if (was_reset)
+			usleep((yield_rng >> 16) % 1024);
+		else if ((yield_rng >> 16) % 8 == 0)
+			sched_yield();
+	}
+	was_reset = false;
+	return (error);
+}
+
+/*
+ * The model must not hold any lock when it maps guest memory, when one of its
+ * layers calls block_if or another layer, and when it returns.
  */
 static void
 check_unlocked(void)
 {
-	struct ufs_dev *dev = env.dev;
-	int i;
 
-	if (dev == NULL)
+	ATF_REQUIRE_EQ_MSG(0, nlocks, "the model holds %d locks", nlocks);
+}
+
+/*
+ * Runs a function that a test has set.  Without one this must not order the
+ * threads, because that would hide races from the thread sanitizer.
+ */
+static void
+call_once(_Atomic(void (*)(void *)) *funcp, void **argp)
+{
+	void (*func)(void *);
+
+	if (atomic_load_explicit(funcp, memory_order_relaxed) == NULL)
 		return;
-	ATF_REQUIRE(!pthread_mutex_isowned_np(&dev->mtx));
-	for (i = 0; i < UFS_MAX_LU; i++)
-		ATF_REQUIRE(!dev->lus[i].present ||
-		    !pthread_mutex_isowned_np(&dev->units[i].mtx));
-	for (i = 0; i < UFS_NUM_WLU; i++)
-		ATF_REQUIRE(!pthread_mutex_isowned_np(&dev->wlus[i].mtx));
+	func = atomic_exchange(funcp, NULL);
+	if (func != NULL)
+		func(*argp);
 }
 
 /*
@@ -152,6 +224,8 @@ static void
 check_enabled(struct tctx *t)
 {
 
+	if (atomic_load_explicit(&env.unchecked, memory_order_relaxed))
+		return;
 	ATF_REQUIRE_MSG(t->pi->pi_d->pe_barread(t->pi, 0, T_REG(hce), 4) != 0,
 	    "the model uses guest memory after a reset");
 }
@@ -175,6 +249,7 @@ blk_tctx(const struct blockif_req *breq)
 static void
 check_idle(struct tctx *t)
 {
+	const struct ufs_dev *dev;
 	int i;
 
 	pthread_mutex_lock(&env.blk_mtx);
@@ -182,12 +257,12 @@ check_idle(struct tctx *t)
 		ATF_REQUIRE_MSG(blk_tctx(env.blk[i].breq) != t,
 		    "block_if has a request after a reset");
 	pthread_mutex_unlock(&env.blk_mtx);
-	pthread_mutex_lock(&env.owned_mtx);
-	for (i = 0; i < T_MAX_OWNED; i++)
-		ATF_REQUIRE_MSG(env.owned[i].req == NULL ||
-		    sc_tctx(env.owned[i].dev->sc) != t,
+	for (i = 0; i < T_MAX_OWNED; i++) {
+		dev = atomic_load_explicit(&env.owned[i].dev,
+		    memory_order_relaxed);
+		ATF_REQUIRE_MSG(dev == NULL || sc_tctx(dev->sc) != t,
 		    "the device layer has a request after a reset");
-	pthread_mutex_unlock(&env.owned_mtx);
+	}
 }
 
 /* libvmmapi */
@@ -215,13 +290,10 @@ vm_map_gpa(struct vmctx *ctx, vm_paddr_t gaddr, size_t len)
 {
 	uint8_t *mem;
 	struct tctx *t = (struct tctx *)ctx;
-	void (*func)(void *);
-	int i, slot;
+	int slot;
 
 	check_unlocked();
-	func = atomic_exchange(&env.map_func, NULL);
-	if (func != NULL)
-		func(env.map_arg);
+	call_once(&env.map_func, &env.map_arg);
 	check_enabled(t);
 
 	mem = t_range(t, &gaddr);
@@ -229,14 +301,11 @@ vm_map_gpa(struct vmctx *ctx, vm_paddr_t gaddr, size_t len)
 		return (NULL);
 
 	for (slot = 0; slot < T_SLOTS; slot++) {
-		if (gaddr != t_ucd(slot))
-			continue;
-		for (i = 0; i < t->norder; i++) {
-			if (t->order[i] == slot)
-				break;
-		}
-		if (i == t->norder)
-			t->order[t->norder++] = slot;
+		if (gaddr == t_ucd(slot) && atomic_load_explicit(
+		    &t->order[slot], memory_order_relaxed) == 0)
+			atomic_store_explicit(&t->order[slot],
+			    atomic_fetch_add_explicit(&t->norder, 1,
+			    memory_order_relaxed) + 1, memory_order_relaxed);
 	}
 
 	return (mem + gaddr);
@@ -342,7 +411,7 @@ pci_generate_msi(struct pci_devinst *pi, int index)
 	struct tctx *t = (struct tctx *)pi->pi_vmctx;
 
 	if (pci_msi_enabled(pi) && index < pci_msi_maxmsgnum(pi))
-		t->nirqs++;
+		atomic_fetch_add_explicit(&t->nirqs, 1, memory_order_relaxed);
 }
 
 void
@@ -351,7 +420,7 @@ pci_generate_msix(struct pci_devinst *pi, int index)
 	struct tctx *t = (struct tctx *)pi->pi_vmctx;
 
 	if (pci_msix_enabled(pi) && index < pi->pi_msix.table_count)
-		t->nirqs++;
+		atomic_fetch_add_explicit(&t->nirqs, 1, memory_order_relaxed);
 }
 
 void
@@ -592,6 +661,7 @@ blk_queue(struct blockif_ctxt *bc, struct blockif_req *breq, enum blk_op op)
 	}
 	bc->nreqs++;
 	env.blk_count++;
+	env.blk_seq++;
 	if (env.blk_sync) {
 		pthread_mutex_unlock(&env.blk_mtx);
 		breq->br_resid = 0;
@@ -600,7 +670,8 @@ blk_queue(struct blockif_ctxt *bc, struct blockif_req *breq, enum blk_op op)
 		bc->nreqs--;
 	} else {
 		ATF_REQUIRE(env.nblk < T_MAX_BLK);
-		env.blk[env.nblk++] = (struct t_blk){ bc, breq, op };
+		env.blk[env.nblk++] = (struct t_blk){ bc, breq, op, bc->lun,
+		    env.blk_seq };
 	}
 	pthread_mutex_unlock(&env.blk_mtx);
 	return (0);
@@ -699,30 +770,60 @@ blk_lun(int i)
 	return (blk_get(i).bc->lun);
 }
 
+uint64_t
+blk_seq(void)
+{
+	uint64_t seq;
+
+	pthread_mutex_lock(&env.blk_mtx);
+	seq = env.blk_seq;
+	pthread_mutex_unlock(&env.blk_mtx);
+	return (seq);
+}
+
+bool
+blk_take(uint32_t i, struct t_blk *blk)
+{
+	bool found;
+
+	pthread_mutex_lock(&env.blk_mtx);
+	found = env.nblk > 0;
+	if (found) {
+		i %= env.nblk;
+		*blk = env.blk[i];
+		env.nblk--;
+		memmove(&env.blk[i], &env.blk[i + 1],
+		    (env.nblk - i) * sizeof(env.blk[0]));
+	}
+	pthread_mutex_unlock(&env.blk_mtx);
+	return (found);
+}
+
+void
+blk_end(const struct t_blk *blk, int err, ssize_t resid)
+{
+	bool saved = in_device;
+
+	in_device = true;
+	blk->breq->br_resid = resid;
+	blk->breq->br_callback(blk->breq, err);
+	in_device = saved;
+	check_unlocked();
+
+	/* As block_if.c, which frees its slot after the callback. */
+	pthread_mutex_lock(&env.blk_mtx);
+	blk->bc->nreqs--;
+	pthread_mutex_unlock(&env.blk_mtx);
+}
+
 void
 blk_done(int i, int err, ssize_t resid)
 {
 	struct t_blk blk;
-	bool saved = in_device;
 
-	pthread_mutex_lock(&env.blk_mtx);
-	ATF_REQUIRE_MSG(i >= 0 && i < env.nblk, "block_if has no request %d",
-	    i);
-	blk = env.blk[i];
-	env.nblk--;
-	memmove(&env.blk[i], &env.blk[i + 1],
-	    (env.nblk - i) * sizeof(env.blk[0]));
-	pthread_mutex_unlock(&env.blk_mtx);
-
-	in_device = true;
-	blk.breq->br_resid = resid;
-	blk.breq->br_callback(blk.breq, err);
-	in_device = saved;
-
-	/* As block_if.c, which frees its slot after the callback. */
-	pthread_mutex_lock(&env.blk_mtx);
-	blk.bc->nreqs--;
-	pthread_mutex_unlock(&env.blk_mtx);
+	(void)blk_get(i);	/* checks i */
+	ATF_REQUIRE(blk_take(i, &blk));
+	blk_end(&blk, err, resid);
 }
 
 void
@@ -837,6 +938,13 @@ mevent_delete(struct mevent *evp)
 	return (0);
 }
 
+void
+timer_select(const struct tctx *t)
+{
+
+	env.timer_owner = t;
+}
+
 /* Returns the first timer, or the first one that runs. */
 static struct mevent *
 timer_find(bool armed)
@@ -846,7 +954,9 @@ timer_find(bool armed)
 
 	for (i = 0; i < T_MAX_TIMERS; i++) {
 		evp = &env.timers[i];
-		if (evp->used && (evp->enabled || !armed))
+		if (evp->used && (evp->enabled || !armed) &&
+		    (env.timer_owner == NULL ||
+		    env.timer_owner == sc_tctx(evp->param)))
 			return (evp);
 	}
 	return (NULL);
@@ -938,26 +1048,58 @@ void	__wrap_ufshci_task_done(struct pci_ufshci_softc *, struct ufs_task *);
 void	__real_ufshci_tm_done(struct pci_ufshci_softc *, struct ufs_tm *);
 void	__wrap_ufshci_tm_done(struct pci_ufshci_softc *, struct ufs_tm *);
 
-/* Replaces the entry from by the entry to.  NULL is a free entry. */
+/* The device layer gets a request. */
 static void
-replace_owned(const struct ufs_dev *dev, const void *from, const void *to)
+add_owned(const struct ufs_dev *dev, const void *req)
+{
+	const struct ufs_dev *none;
+	int i;
+
+	for (i = 0; i < T_MAX_OWNED; i++)
+		ATF_REQUIRE_MSG(atomic_load_explicit(&env.owned[i].req,
+		    memory_order_relaxed) != req,
+		    "a request was submitted twice");
+	for (i = 0; i < T_MAX_OWNED; i++) {
+		none = NULL;
+		if (atomic_compare_exchange_strong_explicit(&env.owned[i].dev,
+		    &none, dev, memory_order_relaxed, memory_order_relaxed)) {
+			atomic_store_explicit(&env.owned[i].req, req,
+			    memory_order_relaxed);
+			return;
+		}
+	}
+	ATF_REQUIRE_MSG(false, "too many requests");
+}
+
+/* The device layer ends a request. */
+static void
+remove_owned(const void *req)
+{
+	const void *old;
+	int i;
+
+	for (i = 0; i < T_MAX_OWNED; i++) {
+		old = req;
+		if (atomic_compare_exchange_strong_explicit(&env.owned[i].req,
+		    &old, NULL, memory_order_relaxed, memory_order_relaxed)) {
+			atomic_store_explicit(&env.owned[i].dev, NULL,
+			    memory_order_relaxed);
+			return;
+		}
+	}
+	ATF_REQUIRE_MSG(false,
+	    "a request ended that the device layer does not have");
+}
+
+int
+t_nowned(void)
 {
 	int i, n;
 
-	n = -1;
-	pthread_mutex_lock(&env.owned_mtx);
-	for (i = 0; i < T_MAX_OWNED; i++) {
-		ATF_REQUIRE_MSG(to == NULL || env.owned[i].req != to,
-		    "a request was submitted twice");
-		if (n == -1 && env.owned[i].req == from)
-			n = i;
-	}
-	ATF_REQUIRE_MSG(n != -1, from != NULL ?
-	    "a request ended that the device layer does not have" :
-	    "too many requests");
-	env.owned[n].req = to;
-	env.owned[n].dev = dev;
-	pthread_mutex_unlock(&env.owned_mtx);
+	n = 0;
+	for (i = 0; i < T_MAX_OWNED; i++)
+		n += env.owned[i].dev != NULL;
+	return (n);
 }
 
 void
@@ -965,8 +1107,8 @@ __wrap_ufs_dev_submit(struct ufs_dev *dev, struct ufs_task *task)
 {
 	bool saved = in_device;
 
-	env.dev = dev;
-	replace_owned(dev, NULL, task);
+	atomic_store_explicit(&env.dev, dev, memory_order_relaxed);
+	add_owned(dev, task);
 	if (!env.hold) {
 		in_device = true;
 		__real_ufs_dev_submit(dev, task);
@@ -984,8 +1126,8 @@ __wrap_ufs_dev_task_mgmt(struct ufs_dev *dev, struct ufs_tm *tm)
 {
 	bool saved = in_device;
 
-	env.dev = dev;
-	replace_owned(dev, NULL, tm);
+	atomic_store_explicit(&env.dev, dev, memory_order_relaxed);
+	add_owned(dev, tm);
 	in_device = true;
 	__real_ufs_dev_task_mgmt(dev, tm);
 	in_device = saved;
@@ -995,11 +1137,9 @@ void
 __wrap_ufs_dev_cancel(struct ufs_dev *dev)
 {
 	bool saved = in_device;
-	void (*func)(void *);
 
-	func = atomic_exchange(&env.cancel_func, NULL);
-	if (func != NULL)
-		func(env.cancel_arg);
+	check_unlocked();
+	call_once(&env.cancel_func, &env.cancel_arg);
 	in_device = true;
 	__real_ufs_dev_cancel(dev);
 	in_device = saved;
@@ -1009,7 +1149,6 @@ void
 __wrap_ufs_dev_reset(struct ufs_dev *dev, enum ufs_reset kind)
 {
 	struct tctx *t = sc_tctx(dev->sc);
-	void (*func)(void *);
 
 	check_unlocked();
 	check_enabled(t);
@@ -1019,26 +1158,22 @@ __wrap_ufs_dev_reset(struct ufs_dev *dev, enum ufs_reset kind)
 	ATF_REQUIRE(dev->mode_change == NULL);
 	pthread_mutex_unlock(&dev->mtx);
 	atomic_fetch_add(&env.resets, 1);
-	func = atomic_exchange(&env.reset_func, NULL);
-	if (func != NULL)
-		func(env.reset_arg);
+	call_once(&env.reset_func, &env.reset_arg);
 	__real_ufs_dev_reset(dev, kind);
 	check_enabled(t);
+	was_reset = true;
 }
 
 void
 __wrap_ufshci_task_done(struct pci_ufshci_softc *sc, struct ufs_task *task)
 {
-	void (*func)(void *);
 
 	check_unlocked();
 	check_enabled(sc_tctx(sc));
 	if (in_device)
-		replace_owned(NULL, task, NULL);
+		remove_owned(task);
 	__real_ufshci_task_done(sc, task);
-	func = atomic_exchange(&env.done_func, NULL);
-	if (func != NULL)
-		func(env.done_arg);
+	call_once(&env.done_func, &env.done_arg);
 	check_enabled(sc_tctx(sc));
 }
 
@@ -1049,7 +1184,7 @@ __wrap_ufshci_tm_done(struct pci_ufshci_softc *sc, struct ufs_tm *tm)
 	check_unlocked();
 	check_enabled(sc_tctx(sc));
 	if (in_device)
-		replace_owned(NULL, tm, NULL);
+		remove_owned(tm);
 	__real_ufshci_tm_done(sc, tm);
 	check_enabled(sc_tctx(sc));
 }
@@ -1076,6 +1211,20 @@ t_on_reset(void (*func)(void *), void *arg)
 
 	env.reset_arg = arg;
 	env.reset_func = func;
+}
+
+void
+t_check_hce(bool on)
+{
+
+	env.unchecked = !on;
+}
+
+void
+t_yield(bool on)
+{
+
+	env.yield = on;
 }
 
 int
@@ -1149,6 +1298,20 @@ t_config(const struct pci_devemu *pde, nvlist_t *nvl, const char *node,
 	return (error);
 }
 
+/* An access beyond the end of a range of guest memory ends the test. */
+static uint8_t *
+new_range(void)
+{
+	uint8_t *mem;
+
+	mem = mmap(NULL, T_MEM_SIZE + getpagesize(), PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	ATF_REQUIRE(mem != MAP_FAILED);
+	ATF_REQUIRE_EQ(0, mprotect(mem + T_MEM_SIZE, getpagesize(),
+	    PROT_NONE));
+	return (mem);
+}
+
 struct tctx *
 t_new(const char *opts)
 {
@@ -1176,8 +1339,7 @@ t_new(const char *opts)
 	pi = calloc(1, sizeof(*pi));
 	ATF_REQUIRE(t != NULL && pi != NULL);
 	t->pi = pi;
-	t->mem = calloc(1, T_MEM_SIZE);
-	ATF_REQUIRE(t->mem != NULL);
+	t->mem = new_range();
 
 	pi->pi_d = pde;
 	pi->pi_vmctx = (struct vmctx *)t;
@@ -1190,13 +1352,12 @@ t_new(const char *opts)
 	set_config_value_node(nvl, "device", pde->pe_emu);
 
 	if (t_config(pde, nvl, node, opts) != 0 || pde->pe_init(pi, nvl) != 0) {
-		free(t->mem);
+		(void)munmap(t->mem, T_MEM_SIZE + getpagesize());
 		free(pi);
 		free(t);
 		return (NULL);
 	}
-	t->high = calloc(1, T_MEM_SIZE);
-	ATF_REQUIRE(t->high != NULL);
+	t->high = new_range();
 	return (t);
 }
 
@@ -1219,6 +1380,7 @@ t_wr(struct tctx *t, uint32_t off, uint32_t val)
 	in_device = false;
 	t->pi->pi_d->pe_barwrite(t->pi, 0, off, 4, val);
 	in_device = saved;
+	check_unlocked();
 }
 
 uint32_t
@@ -1467,22 +1629,22 @@ t_bar_size(struct tctx *t, int bar)
 int
 t_map_order(struct tctx *t, int slots[], int max)
 {
-	int n;
+	int n, slot;
 
-	n = MIN(max, t->norder);
-	memcpy(slots, t->order, n * sizeof(slots[0]));
-	t->norder = 0;
-	return (n);
+	n = atomic_exchange(&t->norder, 0);
+	for (slot = 0; slot < T_SLOTS; slot++) {
+		if (t->order[slot] != 0 && t->order[slot] <= max)
+			slots[t->order[slot] - 1] = slot;
+		t->order[slot] = 0;
+	}
+	return (MIN(max, n));
 }
 
 int
 t_irqs(struct tctx *t)
 {
-	int n;
 
-	n = t->nirqs;
-	t->nirqs = 0;
-	return (n);
+	return (atomic_exchange_explicit(&t->nirqs, 0, memory_order_relaxed));
 }
 
 /*
