@@ -30,7 +30,6 @@
 
 #define	UFS_WRITE_FLAG		(UFS_SET | UFS_CLEAR | UFS_TOGGLE)
 
-#define	UFS_POWER_MODE_ACTIVE	0x11
 /* bPurgeStatus */
 #define	UFS_PURGE_QUEUE_BUSY	0x04	/* a logical unit queue is not empty */
 #define	UFS_PURGE_FAILED	0x05	/* general failure */
@@ -124,7 +123,7 @@ static const struct ufs_attr {
 	},
 	[UFSHCI_ATTR_B_CURRENT_POWER_MODE] = {
 		.access = UFS_READ | UFS_RESET,
-		.def = UFS_POWER_MODE_ACTIVE,
+		.def = UFS_POWER_ACTIVE,
 	},
 	[UFSHCI_ATTR_B_ACTIVE_ICC_LEVEL] = {
 		.access = UFS_READ | UFS_WRITE | UFS_RESET,

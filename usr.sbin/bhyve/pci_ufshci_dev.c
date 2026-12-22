@@ -223,6 +223,7 @@ void
 ufs_dev_task_mgmt(struct ufs_dev *dev, struct ufs_tm *tm)
 {
 	const struct ufshci_upiu_header *req = (const void *)tm->req;
+	uint8_t mode;
 
 	/* As in ufs_dev_submit(), all bits of the type count. */
 	if (req->trans_type !=
@@ -230,6 +231,13 @@ ufs_dev_task_mgmt(struct ufs_dev *dev, struct ufs_tm *tm)
 		ufs_dev_reject(req, ufs_dev_tm_response(tm,
 		    UFSHCI_UPIU_TRANSACTION_CODE_REJECT_UPIU));
 		ufshci_tm_done(dev->sc, tm);
+		return;
+	}
+	/* UFS 2.2 table 7-4 */
+	mode = ufs_dev_power_mode(dev);
+	if (mode == UFS_POWER_SLEEP || mode == UFS_POWER_POWERDOWN) {
+		ufs_dev_tm_done(dev, tm,
+		    UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_FAILED);
 		return;
 	}
 	/* Completes the request itself, maybe later in another thread. */

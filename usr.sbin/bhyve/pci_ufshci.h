@@ -46,6 +46,13 @@
 /* The IDN of qTimestamp, UFS 4.1.  Not in ufshci.h. */
 #define	UFS_IDN_TIMESTAMP	0x30
 
+/* bCurrentPowerMode, UFS 2.2 table 7-10 */
+#define	UFS_POWER_ACTIVE	0x11
+#define	UFS_POWER_SLEEP		0x22
+#define	UFS_POWER_POWERDOWN	0x33
+/* The mode on the way to another one, such as Pre-Sleep */
+#define	UFS_POWER_PRE(mode)	((mode) & 0xf0)
+
 struct pci_devinst;
 struct pci_ufshci_softc;
 
@@ -82,6 +89,7 @@ struct ufs_lu {
 	 */
 	pthread_mutex_t		mtx;
 	bool			ua;	/* power on or reset not reported */
+	bool			stopped;	/* UFS 2.2 section 7.4.4 */
 	struct ufs_mode_pages	mode;
 	struct ufs_mode_pages	mode_saved;
 	/*
@@ -120,6 +128,9 @@ struct ufs_dev {
 	uint32_t		attrs[UFS_NATTRS];	/* by IDN */
 	uint32_t		flags_written;		/* a bit for each IDN */
 	uint32_t		attrs_written;
+	/* The running commands that only the Active mode allows */
+	int			nactive;
+	struct ufs_task		*mode_change;	/* waits until nactive is 0 */
 };
 
 enum ufs_outcome {
@@ -170,10 +181,13 @@ struct ufs_task {
 	uint32_t	blocks;
 	enum ufs_io	io;
 	struct blockif_ctxt *bc;	/* disk of the block_if requests */
-	uint8_t		luns;		/* a bit for each LU left to format */
+	uint8_t		luns;		/* a bit for each LU left to do */
 	bool		flush_first;	/* a flush before the data */
 	bool		flush_last;	/* a flush after the data */
 	bool		bounced;	/* the request uses bounce */
+	bool		counted;	/* in dev->nactive */
+	uint8_t		new_mode;	/* power mode when it ends, or 0 */
+	uint8_t		old_mode;	/* the same for an error */
 	uint64_t	total;		/* bytes to move */
 	uint64_t	done;		/* bytes moved */
 	uint64_t	len;		/* of the block_if request, 0: flush */

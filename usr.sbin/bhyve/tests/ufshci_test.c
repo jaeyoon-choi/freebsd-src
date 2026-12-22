@@ -4338,6 +4338,11 @@ ATF_TC_WITHOUT_HEAD(unit_attention);
 ATF_TC_BODY(unit_attention, tc)
 {
 	static const uint8_t luns[] = { 0, 3, 0x81, 0xb0, 0xc4, 0xd0 };
+	/* All but REQUEST SENSE, INQUIRY and REPORT LUNS */
+	static const uint8_t opcodes[] = {
+		0x00, 0x04, 0x08, 0x0a, 0x1b, 0x1d, 0x25, 0x28, 0x2a, 0x2f,
+		0x34, 0x35, 0x3b, 0x42, 0x55, 0x5a, 0x88, 0x8a, 0x9e
+	};
 	struct tctx *t;
 	size_t i;
 
@@ -4360,16 +4365,20 @@ ATF_TC_BODY(unit_attention, tc)
 	check_residual(t, RESP_U, 255);
 	ATF_CHECK_EQ(0x52400, scsi_code(t, 0, CDB(0x5a, 0, 0x02, 0, 0, 0, 0, 0,
 	    255), T_IN, 255));
+
+	for (i = 0; i < nitems(opcodes); i++) {
+		t_tm(t, 0, 0x08, 0, 0);			/* LOGICAL UNIT RESET */
+		ATF_REQUIRE_EQ(0, tm_service(t, 0));
+		ATF_CHECK_EQ_MSG(0x62900, scsi_code(t, 0, CDB(opcodes[i]),
+		    T_NONE, 0), "opcode %02x", opcodes[i]);
+	}
 }
 
 ATF_TC_WITHOUT_HEAD(sense_codes);
 ATF_TC_BODY(sense_codes, tc)
 {
-	/*
-	 * PRE-FETCH(16), SYNCHRONIZE CACHE(16) and READ BUFFER are optional.
-	 * START STOP UNIT is not implemented yet.
-	 */
-	static const uint8_t absent[] = { 0x90, 0x91, 0x3c, 0x1b };
+	/* PRE-FETCH(16), SYNCHRONIZE CACHE(16) and READ BUFFER are optional. */
+	static const uint8_t absent[] = { 0x90, 0x91, 0x3c };
 	struct tctx *t;
 	size_t i;
 
@@ -4418,7 +4427,7 @@ ATF_TC_BODY(absent_lun, tc)
 	    255), T_IN, 255));
 }
 
-/* 10.8.5, without the commands of RPMB and those that come later */
+/* 10.8.5, without the commands of RPMB */
 ATF_TC_WITHOUT_HEAD(wlun_filter);
 ATF_TC_BODY(wlun_filter, tc)
 {
@@ -4432,7 +4441,7 @@ ATF_TC_BODY(wlun_filter, tc)
 		uint8_t	listed[3];	/* besides 00h, 03h and 12h */
 	} wluns[] = {
 		{ 0x81, { 0xa0 } }, { 0xb0, { 0x08, 0x28, 0x88 } },
-		{ 0xc4, { 0 } }, { 0xd0, { 0x04 } }
+		{ 0xc4, { 0 } }, { 0xd0, { 0x04, 0x1b } }
 	};
 	struct tctx *t;
 	size_t i, j;
@@ -5059,6 +5068,746 @@ ATF_TC_BODY(format_device_queue, tc)
 	do_format(t, 0, 0, 0, 400);
 	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
 	ATF_CHECK_EQ(0, write_attr(t, 0x0c, 4));
+}
+
+/*
+ * START STOP UNIT and the power modes, 7.4.  The sense codes are those of
+ * 7.4.1.9 and 7.4.4.
+ */
+
+#define	PC(n)		((n) << 4)	/* POWER CONDITION */
+#define	SSU_START	0x01
+#define	SSU_LOEJ	0x02
+#define	SSU_NO_FLUSH	0x04
+
+#define	ACTIVE		0x11
+#define	PRE_SLEEP	0x20
+#define	SLEEP		0x22
+#define	PRE_POWERDOWN	0x30
+#define	POWERDOWN	0x33
+
+#define	NOT_STARTED	0x20402u	/* INITIALIZING COMMAND REQUIRED */
+#define	IN_PROGRESS	0x2041au	/* START STOP UNIT IN PROGRESS */
+#define	WRONG_SEQUENCE	0x52c00u	/* COMMAND SEQUENCE ERROR */
+#define	TRANSITION	0x0001fu	/* TO ANOTHER POWER CONDITION */
+
+static void
+put_ssu(struct tctx *t, int slot, uint8_t lun, uint8_t how)
+{
+
+	t_cdb(t, slot, lun, CDB(0x1b, 0, 0, 0, how), T_NONE, 0, 0);
+}
+
+/* Runs a START STOP UNIT whose flushes succeed. */
+static uint32_t
+ssu(struct tctx *t, uint8_t lun, uint8_t how)
+{
+
+	return (scsi_code(t, lun, CDB(0x1b, 0, 0, 0, how), T_NONE, 0));
+}
+
+static uint32_t
+power_mode(struct tctx *t)
+{
+
+	return (read_attr(t, 0x02));
+}
+
+/* What REQUEST SENSE returns */
+static uint32_t
+pollable_sense(struct tctx *t, uint8_t lun)
+{
+
+	return (sense_code(scsi_in(t, lun, CDB(0x03, 0, 0, 0, 18), 18)));
+}
+
+static uint32_t
+read_1(struct tctx *t, uint8_t lun)
+{
+
+	return (scsi_code(t, lun, CDB(0x28, 0, 0, 0, 0, 100, 0, 0, 1), T_IN,
+	    UFS_BLOCK_SIZE));
+}
+
+/* Checks that the only request is the flush of an LU, and completes it. */
+static void
+flush_lu(int lun, int error)
+{
+
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(BLK_FLUSH, blk_op(0));
+	ATF_CHECK_EQ(lun, blk_lun(0));
+	blk_done(0, error, 0);
+}
+
+/* Task management is not in the row of these modes in table 7-4. */
+static void
+check_tm_fails(struct tctx *t)
+{
+	static const uint8_t funcs[] = { 0x01, 0x02, 0x04, 0x08, 0x80, 0x81 };
+	static const uint8_t luns[] = { 0, 0xd0 };
+	size_t i, j;
+
+	for (i = 0; i < nitems(funcs); i++) {
+		for (j = 0; j < nitems(luns); j++) {
+			t_tm(t, 0, funcs[i], luns[j], 9);
+			ATF_CHECK_EQ_MSG(0x05, tm_service(t, 0),
+			    "function %02x", funcs[i]);
+			/* Target Failure */
+			ATF_CHECK_EQ(1, t_utmrd(t, 0)->response_upiu[6]);
+		}
+	}
+}
+
+/* Checks table 7-4 for a device with LU 0 and LU 1 in Sleep or PowerDown. */
+static void
+check_low_power(struct tctx *t, uint8_t mode)
+{
+	/* LU 5 is absent. */
+	static const uint8_t luns[] = { 0, 1, 5, 0x81, 0xb0, 0xc4, 0xd0 };
+	static const uint8_t opcodes[] = {
+		0x00, 0x03, 0x04, 0x08, 0x0a, 0x12, 0x1b, 0x1d, 0x25, 0x28,
+		0x2a, 0x2f, 0x34, 0x35, 0x3b, 0x42, 0x55, 0x5a, 0x88, 0x8a,
+		0x9e, 0xa0, 0xff
+	};
+	size_t i, j;
+
+	(void)blk_count();
+	for (i = 0; i < nitems(luns); i++) {
+		for (j = 0; j < nitems(opcodes); j++) {
+			if (luns[i] == 0xd0 &&
+			    (opcodes[j] == 0x03 || opcodes[j] == 0x1b))
+				continue;
+			ATF_CHECK_EQ_MSG(NOT_STARTED, scsi_code(t, luns[i],
+			    CDB(opcodes[j]), T_NONE, 0),
+			    "lun %02x, opcode %02x", luns[i], opcodes[j]);
+		}
+	}
+	ATF_CHECK_EQ(NOT_STARTED, read_1(t, 0));
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(NOT_STARTED, pollable_sense(t, 0xd0));
+	/* Reading it changes nothing. */
+	ATF_CHECK_EQ(NOT_STARTED, pollable_sense(t, 0xd0));
+
+	/* All queries are allowed. */
+	ATF_CHECK_EQ(mode, power_mode(t));
+	ATF_CHECK_EQ(0, write_attr(t, 0x03, 5));
+	ATF_CHECK_EQ(5, read_attr(t, 0x03));
+	ATF_CHECK_EQ(1, read_flag(t, 0x04));
+	ATF_CHECK_EQ(16384, lu_blocks(t, 0));
+	check_tm_fails(t);
+	ATF_CHECK_EQ(mode, power_mode(t));
+}
+
+ATF_TC_WITHOUT_HEAD(ssu_sleep);
+ATF_TC_BODY(ssu_sleep, tc)
+{
+	struct tctx *t;
+
+	t = new_running("/a.img,lun.1.path=/b.img");
+	/* A unit attention comes first, 11.3.10.3. */
+	ATF_CHECK_EQ(0x62900, ssu(t, 0xd0, PC(2)));
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+	ATF_CHECK_EQ(0, pollable_sense(t, 0xd0));
+
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(2)));
+	check_low_power(t, SLEEP);
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+	ATF_CHECK_EQ(0, pollable_sense(t, 0xd0));
+
+	/* A refused command does not report the unit attention of its LU. */
+	ATF_CHECK_EQ(0x62900, read_1(t, 0));
+	ATF_CHECK_EQ(0, read_1(t, 0));
+	ATF_CHECK_EQ(0x62900, read_1(t, 1));
+	ATF_CHECK_EQ(0, read_1(t, 1));
+	t_tm(t, 0, 0x80, 0, 9);
+	ATF_CHECK_EQ(0, tm_service(t, 0));
+}
+
+ATF_TC_WITHOUT_HEAD(ssu_powerdown);
+ATF_TC_BODY(ssu_powerdown, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(3)));
+	check_low_power(t, POWERDOWN);
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+	ATF_CHECK_EQ(0, read_1(t, 0));
+
+	/* By way of Sleep, 7.4.1.8.6 */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(2)));
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(3)));
+	check_low_power(t, POWERDOWN);
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	ATF_CHECK_EQ(0, read_1(t, 1));
+}
+
+/* Table 7-5: only the mode and the POWER CONDITION field count. */
+ATF_TC_WITHOUT_HEAD(ssu_cdb);
+ATF_TC_BODY(ssu_cdb, tc)
+{
+	static const uint8_t modes[] = { ACTIVE, SLEEP, POWERDOWN };
+	/* Bytes 1, 3 and 4: IMMED, POWER CONDITION MODIFIER, LOEJ, START */
+	static const uint8_t others[][3] = {
+		{ 0, 0, 0 }, { 0x01, 0, 0 }, { 0, 0x0f, 0 },
+		{ 0, 0, SSU_NO_FLUSH }, { 0, 0, SSU_LOEJ }, { 0, 0, SSU_START },
+		{ 0x01, 0, SSU_START | SSU_NO_FLUSH },
+	};
+	struct tctx *t;
+	size_t i, j;
+	uint8_t pc;
+	bool valid;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(modes); i++) {
+		for (pc = 0; pc < 16; pc++) {
+			valid = pc >= 1 && pc <= 3 &&
+			    (modes[i] != POWERDOWN || pc != 2);
+			for (j = 0; j < nitems(others); j++) {
+				ufs_dev_set_power_mode(t_dev(), modes[i]);
+				ATF_CHECK_EQ_MSG(valid ? 0 : 0x52400,
+				    scsi_code(t, 0xd0, CDB(0x1b, others[j][0],
+				    0, others[j][1], PC(pc) | others[j][2]),
+				    T_NONE, 0), "mode %02x, POWER CONDITION "
+				    "%x, case %zu", modes[i], pc, j);
+				ATF_CHECK_EQ_MSG(valid ? pc * 0x11u : modes[i],
+				    power_mode(t), "mode %02x, POWER CONDITION "
+				    "%x, case %zu", modes[i], pc, j);
+			}
+		}
+	}
+}
+
+/* Section 7.4.4: an LU has a power condition of its own. */
+ATF_TC_WITHOUT_HEAD(ssu_lu);
+ATF_TC_BODY(ssu_lu, tc)
+{
+	static const uint8_t medium[] = {
+		0x00, 0x04, 0x08, 0x0a, 0x28, 0x2a, 0x2f, 0x34, 0x35, 0x42,
+		0x88, 0x8a
+	};
+	struct tctx *t;
+	size_t i;
+	uint8_t pc;
+
+	t = new_ready("/a.img,lun.1.path=/b.img,lun.2.path=/c.img,"
+	    "lun.2.ro=true");
+	(void)blk_count();
+	ATF_CHECK_EQ(0, ssu(t, 0, 0));
+	ATF_CHECK_EQ(1, blk_count());			/* a flush */
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+	for (i = 0; i < nitems(medium); i++)
+		ATF_CHECK_EQ_MSG(NOT_STARTED, scsi_code(t, 0, CDB(medium[i]),
+		    T_NONE, 0), "opcode %02x", medium[i]);
+	ATF_CHECK_EQ(NOT_STARTED, read_1(t, 0));
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(NOT_STARTED, pollable_sense(t, 0));
+	/* These do not need the medium. */
+	(void)scsi_in(t, 0, CDB(0x12, 0, 0, 0, 36), 36);
+	(void)scsi_in(t, 0, CDB(0x25), 8);
+	(void)scsi_in(t, 0, CDB(0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	    32), 32);
+	(void)scsi_in(t, 0, CDB(0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 255), 255);
+	(void)mode_sense(t, 0);
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x1d, 0x04), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x3b, 0x02), T_NONE, 0));
+	ATF_CHECK_EQ(0, scsi_code(t, 0, CDB(0x55, 0x10), T_NONE, 0));
+
+	/* Nothing else is stopped. */
+	ATF_CHECK_EQ(0, read_1(t, 1));
+	ATF_CHECK_EQ(0, pollable_sense(t, 1));
+	ATF_CHECK_EQ(0, pollable_sense(t, 0xd0));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0xd0));
+
+	/* Other values of POWER CONDITION change nothing. */
+	for (pc = 1; pc < 16; pc++) {
+		(void)blk_count();
+		ATF_CHECK_EQ(0, ssu(t, 0, PC(pc) | SSU_START));
+		ATF_CHECK_EQ(NOT_STARTED, read_1(t, 0));
+		ATF_CHECK_EQ(0, ssu(t, 1, PC(pc)));
+		ATF_CHECK_EQ(0, blk_count());
+		ATF_CHECK_EQ(0, read_1(t, 1));
+		ATF_CHECK_EQ(ACTIVE, power_mode(t));
+	}
+
+	/* Nor does the power mode change the LU. */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(2)));
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	ATF_CHECK_EQ(NOT_STARTED, read_1(t, 0));
+	ATF_CHECK_EQ(0, read_1(t, 1));
+
+	(void)blk_count();
+	ATF_CHECK_EQ(0, ssu(t, 0, SSU_START));
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(0, pollable_sense(t, 0));
+	ATF_CHECK_EQ(0, read_1(t, 0));
+
+	/* NO_FLUSH, and a disk that cannot be flushed */
+	(void)blk_count();
+	ATF_CHECK_EQ(0, ssu(t, 0, SSU_NO_FLUSH));
+	ATF_CHECK_EQ(NOT_STARTED, read_1(t, 0));
+	ATF_CHECK_EQ(0, ssu(t, 2, SSU_LOEJ));
+	ATF_CHECK_EQ(NOT_STARTED, read_1(t, 2));
+	ATF_CHECK_EQ(0, blk_count());
+
+	/* A LOGICAL UNIT RESET starts the LU. */
+	t_tm(t, 0, 0x08, 0, 0);
+	ATF_CHECK_EQ(0, tm_service(t, 0));
+	ATF_CHECK_EQ(0x62900, read_1(t, 0));
+	ATF_CHECK_EQ(0, read_1(t, 0));
+	ATF_CHECK_EQ(NOT_STARTED, read_1(t, 2));
+}
+
+/* An LU that is stopped while its queue is not empty */
+ATF_TC_WITHOUT_HEAD(ssu_lu_queue);
+ATF_TC_BODY(ssu_lu_queue, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	t_cdb(t, 0, 0, CDB(0x2a, 0, 0, 0, 0, 100, 0, 0, 1), T_OUT, T_DATA,
+	    UFS_BLOCK_SIZE);
+	put_read_1(t, 1, 0, 101);
+	t_ring(t, 0x3);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	put_ssu(t, 2, 0, 0);
+	t_ring(t, 1u << 2);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	ATF_CHECK_EQ(BLK_FLUSH, blk_op(1));
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 2, 0));
+	/* The write was not covered by that flush. */
+	ATF_CHECK_EQ(BLK_WRITE, blk_op(0));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(NOT_STARTED, code_of(t, 1, 0));
+	check_unanswered(t, 0);
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0));
+
+	/* After a failed flush the LU stays stopped, and a retry flushes. */
+	put_ssu(t, 2, 0, 0);
+	t_ring(t, 1u << 2);
+	flush_lu(0, EIO);
+	ATF_CHECK_EQ(0x30c00, code_of(t, 2, 0));
+	ATF_CHECK_EQ(NOT_STARTED, read_1(t, 0));
+	put_ssu(t, 2, 0, 0);
+	t_ring(t, 1u << 2);
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 2, 0));
+	ATF_CHECK_EQ(0, ssu(t, 0, SSU_START));
+	ATF_CHECK_EQ(0, read_1(t, 0));
+}
+
+/* All data is on the disks before the guest gets the response. */
+ATF_TC_WITHOUT_HEAD(ssu_flush);
+ATF_TC_BODY(ssu_flush, tc)
+{
+	static const struct {
+		uint8_t	from;
+		uint8_t	pc;
+		uint8_t	during;
+	} changes[] = {
+		{ ACTIVE, 2, PRE_SLEEP },
+		{ ACTIVE, 3, PRE_POWERDOWN },
+		{ SLEEP, 3, PRE_POWERDOWN },
+		/* An earlier NO_FLUSH may have left data. */
+		{ SLEEP, 2, SLEEP },
+		{ POWERDOWN, 3, POWERDOWN },
+	};
+	struct tctx *t;
+	size_t i;
+	int immed;
+
+	t = new_ready("/a.img,lun.2.path=/b.img,lun.2.ro=true,"
+	    "lun.5.path=/c.img");
+	for (i = 0; i < nitems(changes); i++) {
+		for (immed = 0; immed < 2; immed++) {
+			ufs_dev_set_power_mode(t_dev(), changes[i].from);
+			t_cdb(t, 0, 0xd0, CDB(0x1b, immed, 0, 0,
+			    PC(changes[i].pc)), T_NONE, 0, 0);
+			t_ring(t, 1);
+			check_unanswered(t, 0);
+			ATF_CHECK_EQ(changes[i].during, power_mode(t));
+			flush_lu(0, 0);
+			check_unanswered(t, 0);
+			ATF_CHECK_EQ(changes[i].during, power_mode(t));
+			flush_lu(5, 0);
+			ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+			ATF_CHECK_EQ(changes[i].pc * 0x11u, power_mode(t));
+			ATF_CHECK_EQ(0, blk_npending());
+		}
+		(void)blk_count();
+		ufs_dev_set_power_mode(t_dev(), changes[i].from);
+		ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(changes[i].pc) |
+		    SSU_NO_FLUSH));
+		ATF_CHECK_EQ(0, blk_count());
+		ATF_CHECK_EQ(changes[i].pc * 0x11u, power_mode(t));
+		/* The way back needs none. */
+		ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+		ATF_CHECK_EQ(0, blk_count());
+	}
+
+	/* The callback can run before block_if returns to the model. */
+	blk_sync(true);
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(2)));
+	ATF_CHECK_EQ(2, blk_count());
+	ATF_CHECK_EQ(SLEEP, power_mode(t));
+	blk_sync(false);
+
+	/* Another command in the slot does not go on with the flushes. */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	put_ssu(t, 0, 0xd0, PC(2));
+	t_ring(t, 1);
+	flush_lu(0, EIO);
+	ATF_CHECK_EQ(0x30c00, code_of(t, 0, 0xd0));
+	put_read_1(t, 0, 5, 7);
+	t_ring(t, 1);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(BLK_READ, blk_op(0));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 5));
+	ATF_CHECK_EQ(0, blk_npending());
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+}
+
+/* The mode stays as it was, and no later disk is flushed. */
+ATF_TC_WITHOUT_HEAD(ssu_flush_error);
+ATF_TC_BODY(ssu_flush_error, tc)
+{
+	static const uint8_t from[] = { ACTIVE, SLEEP };
+	struct tctx *t;
+	size_t i;
+	int nth, refuse;
+
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	for (i = 0; i < nitems(from); i++) {
+		for (nth = 0; nth < 2; nth++) {
+			for (refuse = 0; refuse < 2; refuse++) {
+				ufs_dev_set_power_mode(t_dev(), from[i]);
+				put_ssu(t, 0, 0xd0, PC(3));
+				if (refuse && nth == 0)
+					blk_fail(E2BIG);
+				t_ring(t, 1);
+				if (nth == 1) {
+					if (refuse)
+						blk_fail(E2BIG);
+					flush_lu(0, 0);
+				}
+				if (!refuse)
+					flush_lu(nth, EIO);
+				ATF_CHECK_EQ(0x30c00, code_of(t, 0, 0xd0));
+				ATF_CHECK_EQ(0, blk_npending());
+				ATF_CHECK_EQ(from[i], power_mode(t));
+			}
+		}
+		/* A retry starts with the first disk again. */
+		put_ssu(t, 0, 0xd0, PC(3));
+		t_ring(t, 1);
+		flush_lu(0, 0);
+		flush_lu(1, 0);
+		ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+		ATF_CHECK_EQ(POWERDOWN, power_mode(t));
+	}
+	ufs_dev_set_power_mode(t_dev(), ACTIVE);
+	ATF_CHECK_EQ(0, read_1(t, 0));
+}
+
+/*
+ * The device stays in Pre-Sleep until the commands that run have ended,
+ * 7.4.1.5.  Those that start later are refused.
+ */
+ATF_TC_WITHOUT_HEAD(ssu_outstanding);
+ATF_TC_BODY(ssu_outstanding, tc)
+{
+	struct tctx *t;
+	uint8_t pc;
+
+	t = new_ready("/a.img,lun.1.path=/b.img");
+	/* A write of two requests runs on LU 1, and a read waits for it. */
+	t_cdb(t, 0, 1, CDB(0x2a, 0, 0, 0, 0, 100, 0, 0, 200), T_OUT, T_DATA,
+	    200 * UFS_BLOCK_SIZE);
+	t_prdt(t, 0, 200, T_DATA, UFS_BLOCK_SIZE, UFS_BLOCK_SIZE);
+	put_read_1(t, 1, 1, 100 + 128);
+	t_ring(t, 0x3);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	put_ssu(t, 2, 0xd0, PC(2));
+	t_ring(t, 1u << 2);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(PRE_SLEEP, power_mode(t));
+	/* It counts as a command that is not answered. */
+	check_unanswered(t, 2);
+	ATF_CHECK_EQ(0xff, write_attr(t, 0x0c, 4));
+
+	ATF_CHECK_EQ(IN_PROGRESS, read_1(t, 0));
+	ATF_CHECK_EQ(IN_PROGRESS, test_unit_ready(t, 1));
+	ATF_CHECK_EQ(IN_PROGRESS, scsi_code(t, 0, CDB(0x03), T_NONE, 0));
+	ATF_CHECK_EQ(IN_PROGRESS, scsi_code(t, 0, CDB(0x1b), T_NONE, 0));
+	ATF_CHECK_EQ(IN_PROGRESS, scsi_code(t, 0x81, CDB(0xa0), T_NONE, 0));
+	ATF_CHECK_EQ(IN_PROGRESS, scsi_code(t, 5, CDB(0x12), T_NONE, 0));
+	ATF_CHECK_EQ(WRONG_SEQUENCE, test_unit_ready(t, 0xd0));
+	ATF_CHECK_EQ(WRONG_SEQUENCE, scsi_code(t, 0xd0, CDB(0x04), T_NONE, 0));
+	ATF_CHECK_EQ(TRANSITION, pollable_sense(t, 0xd0));
+	for (pc = 0; pc < 16; pc++)
+		ATF_CHECK_EQ(IN_PROGRESS, ssu(t, 0xd0, PC(pc)));
+	ATF_CHECK_EQ(1, read_flag(t, 0x04));
+	ATF_REQUIRE_EQ(1, blk_npending());
+
+	/* Task management is allowed. */
+	t_tm(t, 0, 0x80, 1, 0);
+	ATF_CHECK_EQ(0x08, tm_service(t, 0));
+	t_tm(t, 0, 0x01, 1, 0);
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+
+	/* The second half of the write */
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(IN_PROGRESS, code_of(t, 1, 1));
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(BLK_WRITE, blk_op(0));
+	ATF_CHECK_EQ(228 * UFS_BLOCK_SIZE, blk_req(0)->br_offset);
+	check_unanswered(t, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 1));
+	ATF_CHECK_EQ(0, tm_service(t, 0));
+
+	ATF_CHECK_EQ(PRE_SLEEP, power_mode(t));
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(IN_PROGRESS, read_1(t, 1));
+	flush_lu(1, 0);
+	ATF_CHECK_EQ(0, code_of(t, 2, 0xd0));
+	check_low_power(t, SLEEP);
+
+	/* Commands on several LUs, and a change that needs no flush */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	put_read_1(t, 0, 0, 100);
+	put_read_1(t, 1, 1, 100);
+	t_ring(t, 0x3);
+	put_ssu(t, 2, 0xd0, PC(3) | SSU_NO_FLUSH);
+	t_ring(t, 1u << 2);
+	ATF_CHECK_EQ(PRE_POWERDOWN, power_mode(t));
+	ATF_CHECK_EQ(IN_PROGRESS, ssu(t, 0xd0, PC(1)));
+	/* An Ordered command starts when the change has ended. */
+	t_cdb(t, 3, 0xd0, CDB(0x00), T_NONE, 0, 0);
+	put_ordered(t, 3);
+	t_ring(t, 1u << 3);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 1, 1));
+	check_unanswered(t, 2);
+	check_unanswered(t, 3);
+	/* The error of another command does not matter. */
+	blk_done(0, EIO, UFS_BLOCK_SIZE);
+	ATF_CHECK_EQ(0x31100, code_of(t, 0, 0));
+	ATF_CHECK_EQ(0, code_of(t, 2, 0xd0));
+	ATF_CHECK_EQ(NOT_STARTED, code_of(t, 3, 0xd0));
+	ATF_CHECK_EQ(POWERDOWN, power_mode(t));
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* The unit attention of a reset during the change comes first. */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	put_ssu(t, 2, 0xd0, PC(2));
+	t_ring(t, 1u << 2);
+	t_tm(t, 0, 0x08, 0xd0, 0);
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+	flush_lu(0, 0);
+	flush_lu(1, 0);
+	ATF_CHECK_EQ(0, code_of(t, 2, 0xd0));
+	ATF_CHECK_EQ(0, tm_service(t, 0));
+	ATF_CHECK_EQ(SLEEP, power_mode(t));
+	ATF_CHECK_EQ(0x62900, pollable_sense(t, 0xd0));
+	ATF_CHECK_EQ(NOT_STARTED, pollable_sense(t, 0xd0));
+}
+
+/* A format of the device writes to all disks from the queue of D0h. */
+ATF_TC_WITHOUT_HEAD(ssu_format);
+ATF_TC_BODY(ssu_format, tc)
+{
+	struct t_disk disk = { .path = "/a.img", .size = 200 * UFS_BLOCK_SIZE,
+	    .sectsz = 512 };
+	struct tctx *t;
+
+	t_disk(&disk);
+	t = new_ready("/a.img");
+	put_format(t, 0, 0xd0);
+	put_ssu(t, 1, 0xd0, PC(2));
+	t_ring(t, 0x3);
+	ATF_CHECK_EQ(PRE_SLEEP, power_mode(t));
+	do_format(t, 0, 0, 0, 200);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	check_unanswered(t, 1);
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(SLEEP, power_mode(t));
+
+	/* One that waits for an Ordered change starts too late. */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	put_ssu(t, 0, 0xd0, PC(2));
+	put_ordered(t, 0);
+	put_format(t, 1, 0xd0);
+	t_ring(t, 0x3);
+	check_unanswered(t, 1);
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	ATF_CHECK_EQ(NOT_STARTED, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+ATF_TC_WITHOUT_HEAD(ssu_twice);
+ATF_TC_BODY(ssu_twice, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	/* One after the other */
+	put_ssu(t, 0, 0xd0, PC(3) | SSU_NO_FLUSH);
+	put_ssu(t, 1, 0xd0, PC(1));
+	put_ssu(t, 2, 0xd0, PC(2) | SSU_NO_FLUSH);
+	t_ring(t, 0x7);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(0, code_of(t, 2, 0xd0));
+	ATF_CHECK_EQ(SLEEP, power_mode(t));
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+
+	/* The second one is refused while the first one runs. */
+	put_ssu(t, 0, 0xd0, PC(2));
+	put_ssu(t, 1, 0xd0, PC(2));
+	put_ssu(t, 2, 0xd0, PC(1));
+	put_ordered(t, 2);
+	t_ring(t, 0x7);
+	ATF_CHECK_EQ(IN_PROGRESS, code_of(t, 1, 0xd0));
+	/* An Ordered one waits for it. */
+	check_unanswered(t, 2);
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	ATF_CHECK_EQ(0, code_of(t, 2, 0xd0));
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+
+	/* A flush in Sleep does not undo a change that comes after it. */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(2)));
+	put_ssu(t, 0, 0xd0, PC(2));
+	put_ssu(t, 1, 0xd0, PC(1));
+	t_ring(t, 0x3);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0xd0));
+	ATF_CHECK_EQ(ACTIVE, power_mode(t));
+
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(2)));
+	put_ssu(t, 0, 0xd0, PC(2));
+	put_ssu(t, 1, 0xd0, PC(3));
+	t_ring(t, 0x3);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	ATF_CHECK_EQ(PRE_POWERDOWN, power_mode(t));
+	blk_done(0, EIO, 0);
+	ATF_CHECK_EQ(0x30c00, code_of(t, 0, 0xd0));
+	ATF_CHECK_EQ(PRE_POWERDOWN, power_mode(t));
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(POWERDOWN, power_mode(t));
+}
+
+struct vcpu_ssu {
+	struct tctx	*t;
+	int		maps;	/* mappings of guest memory to skip */
+	bool		sent;
+};
+
+static void *
+ring_slot_1_and_return(void *arg)
+{
+
+	t_ring(arg, 1u << 1);
+	return (NULL);
+}
+
+static void
+ssu_on_map(void *arg)
+{
+	struct vcpu_ssu *vcpu = arg;
+
+	if (vcpu->maps-- > 0) {
+		t_on_map(ssu_on_map, vcpu);
+		return;
+	}
+	vcpu->sent = true;
+	run_on_other_vcpu(ring_slot_1_and_return, vcpu->t);
+}
+
+static void
+ssu_on_done(void *arg)
+{
+	struct tctx *t = arg;
+
+	/* The guest can see the response, but the command still counts. */
+	ATF_CHECK_EQ(0, code_of(t, 0, 0));
+	run_on_other_vcpu(ring_slot_1_and_return, t);
+	check_unanswered(t, 1);
+	ATF_CHECK_EQ(PRE_SLEEP, power_mode(t));
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+/* Another vCPU puts the device to sleep while a write starts or ends. */
+ATF_TC_WITHOUT_HEAD(ssu_race);
+ATF_TC_BODY(ssu_race, tc)
+{
+	struct vcpu_ssu vcpu;
+	struct tctx *t;
+	int maps, nrefused, nwritten;
+
+	t = new_ready("/a.img");
+	nrefused = nwritten = 0;
+	for (maps = 0;; maps++) {
+		t_cdb(t, 0, 0, CDB(0x2a, 0, 0, 0, 0, 100, 0, 0, 1), T_OUT,
+		    T_DATA, UFS_BLOCK_SIZE);
+		put_ssu(t, 1, 0xd0, PC(2) | SSU_NO_FLUSH);
+		vcpu = (struct vcpu_ssu){ .t = t, .maps = maps };
+		t_on_map(ssu_on_map, &vcpu);
+		t_ring(t, 1);
+		t_on_map(NULL, NULL);
+		if (!vcpu.sent)
+			break;
+		if (blk_npending() == 0) {
+			/* The device slept before the write started. */
+			ATF_CHECK_EQ(NOT_STARTED, code_of(t, 0, 0));
+			nrefused++;
+		} else {
+			/* The change waits for the write. */
+			check_unanswered(t, 1);
+			ATF_CHECK_EQ(PRE_SLEEP, power_mode(t));
+			blk_done(0, 0, 0);
+			ATF_CHECK_EQ(0, code_of(t, 0, 0));
+			nwritten++;
+		}
+		ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+		ATF_CHECK_EQ(SLEEP, power_mode(t));
+		ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	}
+	ATF_CHECK(nrefused > 0);
+	ATF_CHECK(nwritten > 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 0, 0));
+
+	put_ssu(t, 1, 0xd0, PC(2));
+	put_read_1(t, 0, 0, 100);
+	t_ring(t, 1);
+	t_on_done(ssu_on_done, t);
+	blk_done(0, 0, 0);
+	flush_lu(0, 0);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(SLEEP, power_mode(t));
+
+	/* The same for a command that needs no block_if request */
+	ATF_CHECK_EQ(0, ssu(t, 0xd0, PC(1)));
+	t_cdb(t, 0, 0, CDB(0x00), T_NONE, 0, 0);
+	put_ssu(t, 1, 0xd0, PC(2) | SSU_NO_FLUSH);
+	t_on_done(ssu_on_done, t);
+	t_ring(t, 1);
+	ATF_CHECK_EQ(0, code_of(t, 1, 0xd0));
+	ATF_CHECK_EQ(SLEEP, power_mode(t));
 }
 
 /* A command whose data buffer is bad has no response UPIU. */
@@ -8599,6 +9348,17 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, format_queue);
 	ATF_TP_ADD_TC(tp, format_ordered);
 	ATF_TP_ADD_TC(tp, format_device_queue);
+	ATF_TP_ADD_TC(tp, ssu_sleep);
+	ATF_TP_ADD_TC(tp, ssu_powerdown);
+	ATF_TP_ADD_TC(tp, ssu_cdb);
+	ATF_TP_ADD_TC(tp, ssu_lu);
+	ATF_TP_ADD_TC(tp, ssu_lu_queue);
+	ATF_TP_ADD_TC(tp, ssu_flush);
+	ATF_TP_ADD_TC(tp, ssu_flush_error);
+	ATF_TP_ADD_TC(tp, ssu_outstanding);
+	ATF_TP_ADD_TC(tp, ssu_format);
+	ATF_TP_ADD_TC(tp, ssu_twice);
+	ATF_TP_ADD_TC(tp, ssu_race);
 	ATF_TP_ADD_TC(tp, scsi_bad_buffer);
 	ATF_TP_ADD_TC(tp, inquiry_low_bits);
 	ATF_TP_ADD_TC(tp, command_set_type);

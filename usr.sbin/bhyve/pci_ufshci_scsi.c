@@ -40,6 +40,7 @@
 #define	UFS_GROUP_NUMBER_MASK	0x1f
 #define	UFS_GROUP_SYSTEM_DATA	0x10	/* only for writes */
 #define	UFS_PRE_FETCH_10	0x34
+#define	UFS_SSS_NO_FLUSH	0x04	/* in START STOP UNIT */
 
 /* Task attributes, UFS 2.2 table 10-7 */
 #define	UFS_ATTR_SIMPLE		0
@@ -351,6 +352,17 @@ ufs_scsi_take_ua(struct ufs_lu *lu)
 	return (ua);
 }
 
+static bool
+ufs_scsi_stopped(struct ufs_lu *lu)
+{
+	bool stopped;
+
+	pthread_mutex_lock(&lu->mtx);
+	stopped = lu->stopped;
+	pthread_mutex_unlock(&lu->mtx);
+	return (stopped);
+}
+
 /* By the backend, or by the guest with the SWP bit */
 static bool
 ufs_scsi_write_protected_locked(const struct ufs_lu *lu)
@@ -539,16 +551,25 @@ ufs_scsi_request_sense(struct ufs_dev *dev, struct ufs_lu *lu,
 {
 	const struct scsi_request_sense *cdb = ufs_scsi_cdb(t);
 	uint8_t buf[UFS_SENSE_LEN];
+	uint8_t mode;
 
 	/* The unit attention stays when this command fails. */
 	if ((cdb->byte2 & SRS_DESC) != 0) {
 		ufs_scsi_bad_cdb(t);
 		return;
 	}
+	mode = ufs_dev_power_mode(dev);
 	if (lu == NULL)
 		ufs_scsi_sense(buf, SSD_KEY_ILLEGAL_REQUEST, 0x25, 0x00);
 	else if (ufs_scsi_take_ua(lu))
 		ufs_scsi_sense(buf, SSD_KEY_UNIT_ATTENTION, 0x29, 0x00);
+	else if (ufs_scsi_stopped(lu) || mode == UFS_POWER_SLEEP ||
+	    mode == UFS_POWER_POWERDOWN)
+		/* INITIALIZING COMMAND REQUIRED */
+		ufs_scsi_sense(buf, SSD_KEY_NOT_READY, 0x04, 0x02);
+	else if (mode != UFS_POWER_ACTIVE)
+		/* TRANSITIONING TO ANOTHER POWER CONDITION */
+		ufs_scsi_sense(buf, SSD_KEY_NO_SENSE, 0x00, 0x1f);
 	else
 		ufs_scsi_sense(buf, SSD_KEY_NO_SENSE, 0x00, 0x00);
 	ufs_scsi_data_in(dev, t, buf, sizeof(buf), cdb->length);
@@ -885,20 +906,88 @@ ufs_scsi_format_unit(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 	t->io = UFS_IO_FORMAT;
 }
 
-/* Selects the LU that a format writes next, if one is left. */
+/* Selects the next one of the LUs in luns. */
 static void
-ufs_scsi_format_next(struct ufs_dev *dev, struct ufs_task *t)
+ufs_scsi_next_lu(struct ufs_dev *dev, struct ufs_task *t)
 {
 	const struct ufs_lu *lu;
 
-	if (t->luns == 0)
-		return;
 	lu = &dev->units[ffs(t->luns) - 1];
 	t->luns &= t->luns - 1;
 	t->bc = lu->bc;
-	t->total = lu->info->blocks * UFS_BLOCK_SIZE;
+	if (t->io == UFS_IO_FORMAT)
+		t->total = lu->info->blocks * UFS_BLOCK_SIZE;
 	t->done = 0;
 	t->flush_last = true;
+}
+
+/*
+ * Changes the power mode of the device, UFS 2.2 table 7-5.  In Sleep and
+ * PowerDown the disks are flushed even if the mode stays the same, because an
+ * earlier command may have had NO_FLUSH set.
+ */
+static void
+ufs_scsi_change_mode(struct ufs_dev *dev, struct ufs_task *t, uint8_t how)
+{
+	const uint8_t pc = how & SSS_PC_MASK;
+	const uint8_t target = pc | pc >> 4;	/* 2h gives 22h */
+	uint32_t *mode = &dev->attrs[UFSHCI_ATTR_B_CURRENT_POWER_MODE];
+	bool busy, valid;
+	int i;
+
+	pthread_mutex_lock(&dev->mtx);
+	busy = *mode == UFS_POWER_PRE(*mode);
+	valid = pc == SSS_PC_ACTIVE || pc == SSS_PC_STANDBY ||
+	    (pc == SSS_PC_IDLE && *mode != UFS_POWER_POWERDOWN);
+	if (!busy && valid && target != *mode) {
+		if (target == UFS_POWER_ACTIVE)
+			*mode = target;
+		else {
+			t->old_mode = *mode;
+			t->new_mode = target;
+			*mode = UFS_POWER_PRE(target);
+		}
+	}
+	pthread_mutex_unlock(&dev->mtx);
+
+	if (busy) {
+		/* START STOP UNIT COMMAND IN PROGRESS */
+		ufs_scsi_check(t, SSD_KEY_NOT_READY, 0x04, 0x1a);
+		return;
+	}
+	if (!valid) {
+		ufs_scsi_bad_cdb(t);
+		return;
+	}
+	if (target == UFS_POWER_ACTIVE || (how & UFS_SSS_NO_FLUSH) != 0)
+		return;
+	for (i = 0; i < UFS_MAX_LU; i++)
+		if (dev->lus[i].present && !dev->lus[i].ro)
+			t->luns |= 1u << i;
+}
+
+/*
+ * UFS 2.2 sections 7.4.2 and 7.4.4.  With IMMED the response comes after the
+ * change as well, so that it can report a failed flush.
+ */
+static void
+ufs_scsi_start_stop(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
+{
+	const struct scsi_start_stop_unit *cdb = ufs_scsi_cdb(t);
+	const bool stop = (cdb->how & SSS_START) == 0;
+
+	if (lu->kind == UFS_LU_DEVICE) {
+		ufs_scsi_change_mode(dev, t, cdb->how);
+		return;
+	}
+	/* Only the Device well-known LU has other power conditions. */
+	if ((cdb->how & SSS_PC_MASK) != SSS_PC_START_VALID)
+		return;
+	pthread_mutex_lock(&lu->mtx);
+	lu->stopped = stop;
+	pthread_mutex_unlock(&lu->mtx);
+	t->flush_last = stop && (cdb->how & UFS_SSS_NO_FLUSH) == 0 &&
+	    !lu->info->ro;
 }
 
 /* UFS 2.2 sections 11.3.5 to 11.3.7 and 11.3.14 to 11.3.16 */
@@ -1079,34 +1168,39 @@ static const struct ufs_scsi_cmd {
 	uint8_t	opcode;
 	uint8_t	kinds;		/* of LU, UFS 2.2 table 10-59 */
 	bool	ignores_ua;	/* runs with a unit attention pending */
+	bool	medium;		/* needs an LU that is not stopped */
 	/* Ends the command, or sets what ufs_scsi_io() has to do. */
 	void	(*exec)(struct ufs_dev *, struct ufs_lu *, struct ufs_task *);
 } ufs_scsi_cmds[] = {
-	{ TEST_UNIT_READY, UFS_LU_ANY, false, ufs_scsi_test_unit_ready },
-	{ REQUEST_SENSE, UFS_LU_ANY, true, ufs_scsi_request_sense },
-	{ FORMAT_UNIT, UFS_LU_DISK | UFS_LU_DEVICE, false,
+	{ TEST_UNIT_READY, UFS_LU_ANY, false, true, ufs_scsi_test_unit_ready },
+	{ REQUEST_SENSE, UFS_LU_ANY, true, false, ufs_scsi_request_sense },
+	{ FORMAT_UNIT, UFS_LU_DISK | UFS_LU_DEVICE, false, true,
 	    ufs_scsi_format_unit },
-	{ READ_6, UFS_LU_DISK, false, ufs_scsi_read },
-	{ READ_6, UFS_LU_BOOT, false, ufs_scsi_test_unit_ready },
-	{ WRITE_6, UFS_LU_DISK, false, ufs_scsi_write },
-	{ INQUIRY, UFS_LU_ANY, true, ufs_scsi_inquiry },
-	{ SEND_DIAGNOSTIC, UFS_LU_DISK, false, ufs_scsi_send_diagnostic },
-	{ READ_CAPACITY, UFS_LU_DISK, false, ufs_scsi_read_capacity_10 },
-	{ READ_10, UFS_LU_DISK, false, ufs_scsi_read },
-	{ READ_10, UFS_LU_BOOT, false, ufs_scsi_test_unit_ready },
-	{ WRITE_10, UFS_LU_DISK, false, ufs_scsi_write },
-	{ VERIFY_10, UFS_LU_DISK, false, ufs_scsi_verify },
-	{ UFS_PRE_FETCH_10, UFS_LU_DISK, false, ufs_scsi_pre_fetch },
-	{ SYNCHRONIZE_CACHE, UFS_LU_DISK, false, ufs_scsi_sync_cache },
-	{ WRITE_BUFFER, UFS_LU_DISK, false, ufs_scsi_write_buffer },
-	{ UNMAP, UFS_LU_DISK, false, ufs_scsi_unmap },
-	{ MODE_SELECT_10, UFS_LU_DISK, false, ufs_scsi_mode_select },
-	{ MODE_SENSE_10, UFS_LU_DISK, false, ufs_scsi_mode_sense },
-	{ READ_16, UFS_LU_DISK, false, ufs_scsi_read },
-	{ READ_16, UFS_LU_BOOT, false, ufs_scsi_test_unit_ready },
-	{ WRITE_16, UFS_LU_DISK, false, ufs_scsi_write },
-	{ SERVICE_ACTION_IN, UFS_LU_DISK, false, ufs_scsi_read_capacity_16 },
-	{ REPORT_LUNS, UFS_LU_DISK | UFS_LU_REPORT_LUNS, true,
+	{ READ_6, UFS_LU_DISK, false, true, ufs_scsi_read },
+	{ READ_6, UFS_LU_BOOT, false, true, ufs_scsi_test_unit_ready },
+	{ WRITE_6, UFS_LU_DISK, false, true, ufs_scsi_write },
+	{ INQUIRY, UFS_LU_ANY, true, false, ufs_scsi_inquiry },
+	{ SEND_DIAGNOSTIC, UFS_LU_DISK, false, false,
+	    ufs_scsi_send_diagnostic },
+	{ START_STOP_UNIT, UFS_LU_DISK | UFS_LU_DEVICE, false, false,
+	    ufs_scsi_start_stop },
+	{ READ_CAPACITY, UFS_LU_DISK, false, false, ufs_scsi_read_capacity_10 },
+	{ READ_10, UFS_LU_DISK, false, true, ufs_scsi_read },
+	{ READ_10, UFS_LU_BOOT, false, true, ufs_scsi_test_unit_ready },
+	{ WRITE_10, UFS_LU_DISK, false, true, ufs_scsi_write },
+	{ VERIFY_10, UFS_LU_DISK, false, true, ufs_scsi_verify },
+	{ UFS_PRE_FETCH_10, UFS_LU_DISK, false, true, ufs_scsi_pre_fetch },
+	{ SYNCHRONIZE_CACHE, UFS_LU_DISK, false, true, ufs_scsi_sync_cache },
+	{ WRITE_BUFFER, UFS_LU_DISK, false, false, ufs_scsi_write_buffer },
+	{ UNMAP, UFS_LU_DISK, false, true, ufs_scsi_unmap },
+	{ MODE_SELECT_10, UFS_LU_DISK, false, false, ufs_scsi_mode_select },
+	{ MODE_SENSE_10, UFS_LU_DISK, false, false, ufs_scsi_mode_sense },
+	{ READ_16, UFS_LU_DISK, false, true, ufs_scsi_read },
+	{ READ_16, UFS_LU_BOOT, false, true, ufs_scsi_test_unit_ready },
+	{ WRITE_16, UFS_LU_DISK, false, true, ufs_scsi_write },
+	{ SERVICE_ACTION_IN, UFS_LU_DISK, false, false,
+	    ufs_scsi_read_capacity_16 },
+	{ REPORT_LUNS, UFS_LU_DISK | UFS_LU_REPORT_LUNS, true, false,
 	    ufs_scsi_report_luns },
 };
 
@@ -1139,6 +1233,50 @@ ufs_scsi_exec_absent(struct ufs_dev *dev, struct ufs_task *t, uint8_t lun,
 		ufs_scsi_check(t, SSD_KEY_ILLEGAL_REQUEST, 0x25, 0x00);
 }
 
+/*
+ * Ends a command that the power mode does not allow, UFS 2.2 table 7-14, and
+ * table 7-6 for the Device well-known LU.  lu is NULL for an absent LU.
+ */
+static void
+ufs_scsi_refuse(struct ufs_task *t, const struct ufs_lu *lu, uint8_t mode)
+{
+
+	if (mode != UFS_POWER_PRE(mode))
+		/* INITIALIZING COMMAND REQUIRED */
+		ufs_scsi_check(t, SSD_KEY_NOT_READY, 0x04, 0x02);
+	else if (lu != NULL && lu->kind == UFS_LU_DEVICE)
+		/* COMMAND SEQUENCE ERROR */
+		ufs_scsi_check(t, SSD_KEY_ILLEGAL_REQUEST, 0x2c, 0x00);
+	else	/* START STOP UNIT COMMAND IN PROGRESS */
+		ufs_scsi_check(t, SSD_KEY_NOT_READY, 0x04, 0x1a);
+}
+
+/*
+ * UFS 2.2 table 7-4.  Returns false when the command has ended, because the
+ * power mode does not allow it.  A change of the mode waits for all commands
+ * that got true here, except those that every mode allows.
+ */
+static bool
+ufs_scsi_check_mode(struct ufs_dev *dev, const struct ufs_lu *lu,
+    struct ufs_task *t, uint8_t opcode)
+{
+	uint8_t mode;
+
+	if (lu->kind == UFS_LU_DEVICE &&
+	    (opcode == START_STOP_UNIT || opcode == REQUEST_SENSE))
+		return (true);
+	pthread_mutex_lock(&dev->mtx);
+	mode = dev->attrs[UFSHCI_ATTR_B_CURRENT_POWER_MODE];
+	if (mode == UFS_POWER_ACTIVE) {
+		dev->nactive++;
+		t->counted = true;
+	}
+	pthread_mutex_unlock(&dev->mtx);
+	if (!t->counted)
+		ufs_scsi_refuse(t, lu, mode);
+	return (t->counted);
+}
+
 static void
 ufs_scsi_exec(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 {
@@ -1147,6 +1285,8 @@ ufs_scsi_exec(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 	size_t i;
 
 	opcode = *(const uint8_t *)ufs_scsi_cdb(t);
+	if (!ufs_scsi_check_mode(dev, lu, t, opcode))
+		return;
 	for (i = 0; i < nitems(ufs_scsi_cmds); i++) {
 		cmd = &ufs_scsi_cmds[i];
 		if (cmd->opcode == opcode && (cmd->kinds & lu->kind) != 0)
@@ -1162,13 +1302,19 @@ ufs_scsi_exec(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_task *t)
 		ufs_scsi_check(t, SSD_KEY_UNIT_ATTENTION, 0x29, 0x00);
 		return;
 	}
+	if (cmd->medium && ufs_scsi_stopped(lu)) {
+		/* INITIALIZING COMMAND REQUIRED */
+		ufs_scsi_check(t, SSD_KEY_NOT_READY, 0x04, 0x02);
+		return;
+	}
 	cmd->exec(dev, lu, t);
 }
 
 /*
  * The queues.  A task in lu->running has one owner at a time: the thread that
  * runs it, or block_if while it has a request.  Only the owner may touch it,
- * except for link and end_lba, which lu->mtx protects.
+ * except for link and end_lba, which lu->mtx protects.  A task in
+ * dev->mode_change has no owner until ufs_scsi_resume() returns it.
  */
 
 /* Turns the response into the error of the block_if request that failed. */
@@ -1185,6 +1331,7 @@ ufs_scsi_io_failed(struct ufs_task *t)
 		ufs_scsi_check(t, SSD_KEY_MEDIUM_ERROR, 0x11, 0x00);
 	else	/* WRITE ERROR */
 		ufs_scsi_check(t, SSD_KEY_MEDIUM_ERROR, 0x0c, 0x00);
+	t->new_mode = t->old_mode;
 }
 
 /*
@@ -1249,11 +1396,45 @@ ufs_scsi_io_buffers(struct ufs_dev *dev, struct ufs_task *t)
 	return (true);
 }
 
+/*
+ * Whether a change of the power mode has to wait for other commands.  If so,
+ * another thread may already have gone on with it.
+ */
+static bool
+ufs_scsi_suspend(struct ufs_dev *dev, struct ufs_task *t)
+{
+	bool wait;
+
+	pthread_mutex_lock(&dev->mtx);
+	wait = dev->nactive != 0;
+	if (wait)
+		dev->mode_change = t;
+	pthread_mutex_unlock(&dev->mtx);
+	return (wait);
+}
+
+/* Returns the change that ufs_scsi_suspend() held, if it can go on. */
+static struct ufs_task *
+ufs_scsi_resume(struct ufs_dev *dev)
+{
+	struct ufs_task *t;
+
+	t = NULL;
+	pthread_mutex_lock(&dev->mtx);
+	if (dev->nactive == 0) {
+		t = dev->mode_change;
+		dev->mode_change = NULL;
+	}
+	pthread_mutex_unlock(&dev->mtx);
+	return (t);
+}
+
 static void	ufs_scsi_io_done(struct blockif_req *, int);
 
 /*
  * Starts the next block_if request.  Returns true when the command has ended.
- * Otherwise ufs_scsi_io_done() goes on and may already have ended the task.
+ * Otherwise ufs_scsi_io_done() or ufs_scsi_run() goes on and may already have
+ * ended the task.
  */
 static bool
 ufs_scsi_io(struct ufs_dev *dev, struct ufs_task *t)
@@ -1265,8 +1446,10 @@ ufs_scsi_io(struct ufs_dev *dev, struct ufs_task *t)
 
 	br->br_callback = ufs_scsi_io_done;
 	br->br_param = t;
-	if (t->io == UFS_IO_FORMAT && t->done == t->total && !t->flush_last)
-		ufs_scsi_format_next(dev, t);
+	if (t->new_mode != 0 && ufs_scsi_suspend(dev, t))
+		return (false);
+	if (t->luns != 0 && t->done == t->total && !t->flush_last)
+		ufs_scsi_next_lu(dev, t);
 	if (t->flush_first || t->done == t->total) {
 		if (!t->flush_first && !t->flush_last)
 			return (true);
@@ -1453,6 +1636,7 @@ ufs_scsi_reset_lu_locked(struct ufs_lu *lu)
 {
 
 	lu->ua = true;
+	lu->stopped = false;
 	lu->mode = lu->mode_saved;
 }
 
@@ -1493,8 +1677,12 @@ ufs_scsi_end(struct ufs_dev *dev, struct ufs_task *t)
 {
 	struct ufs_lu *lu = t->lu;
 	struct ufs_ending ending;
+	const bool counted = t->counted;
 	const bool exclusive = t->attr != UFS_ATTR_SIMPLE;
 	bool tms;
+
+	if (t->new_mode != 0)
+		ufs_dev_set_power_mode(dev, t->new_mode);
 
 	pthread_mutex_lock(&lu->mtx);
 	TAILQ_REMOVE(&lu->running, t, link);
@@ -1511,11 +1699,19 @@ ufs_scsi_end(struct ufs_dev *dev, struct ufs_task *t)
 	tms = !TAILQ_EMPTY(&lu->tms);
 	pthread_mutex_unlock(&lu->mtx);
 
+	if (counted) {
+		pthread_mutex_lock(&dev->mtx);
+		dev->nactive--;
+		pthread_mutex_unlock(&dev->mtx);
+	}
 	if (tms)
 		ufs_scsi_answer_tms(dev, lu);
 }
 
-/* Starts all tasks that can start.  Called after every change of the queue. */
+/*
+ * Starts all tasks that can start, and a change of the power mode that waited.
+ * Called after every change of the queue.
+ */
 static void
 ufs_scsi_run(struct ufs_dev *dev, struct ufs_lu *lu)
 {
@@ -1532,10 +1728,13 @@ ufs_scsi_run(struct ufs_dev *dev, struct ufs_lu *lu)
 				lu->nexclusive++;
 		}
 		pthread_mutex_unlock(&lu->mtx);
-		if (t == NULL)
-			return;
 
-		ufs_scsi_exec(dev, lu, t);
+		if (t != NULL)
+			ufs_scsi_exec(dev, lu, t);
+		else if ((t = ufs_scsi_resume(dev)) != NULL)
+			lu = t->lu;
+		else
+			return;
 		if (ufs_scsi_io(dev, t))
 			ufs_scsi_end(dev, t);
 	}
@@ -1543,14 +1742,15 @@ ufs_scsi_run(struct ufs_dev *dev, struct ufs_lu *lu)
 
 /*
  * Called when all data of a write is written, but not flushed.  Earlier, the
- * flush of a MODE SELECT that turns WCE off could miss a part of the data.
+ * flush of a MODE SELECT that turns WCE off, or of a START STOP UNIT, could
+ * miss a part of the data.
  */
 static void
 ufs_scsi_written(struct ufs_lu *lu, struct ufs_task *t)
 {
 
 	pthread_mutex_lock(&lu->mtx);
-	if (ufs_scsi_write_through(&lu->mode))
+	if (lu->stopped || ufs_scsi_write_through(&lu->mode))
 		t->flush_last = true;
 	pthread_mutex_unlock(&lu->mtx);
 }
@@ -1630,6 +1830,7 @@ ufs_scsi_submit(struct ufs_dev *dev, struct ufs_task *t)
 	const struct ufshci_upiu_header *req = (const void *)t->req;
 	struct ufshci_upiu_header *resp;
 	struct ufs_lu *lu;
+	uint8_t mode;
 
 	resp = ufs_dev_response(t, UFSHCI_UPIU_TRANSACTION_CODE_RESPONSE);
 	resp->lun = req->lun;
@@ -1647,8 +1848,12 @@ ufs_scsi_submit(struct ufs_dev *dev, struct ufs_task *t)
 
 	lu = ufs_scsi_find_lu(dev, req->lun);
 	if (lu == NULL) {
-		ufs_scsi_exec_absent(dev, t, req->lun,
-		    *(const uint8_t *)ufs_scsi_cdb(t));
+		mode = ufs_dev_power_mode(dev);
+		if (mode == UFS_POWER_ACTIVE)
+			ufs_scsi_exec_absent(dev, t, req->lun,
+			    *(const uint8_t *)ufs_scsi_cdb(t));
+		else
+			ufs_scsi_refuse(t, NULL, mode);
 		ufshci_task_done(dev->sc, t);
 		return;
 	}
@@ -1660,6 +1865,10 @@ ufs_scsi_submit(struct ufs_dev *dev, struct ufs_task *t)
 		t->attr = UFS_ATTR_SIMPLE;
 	t->io = UFS_IO_NONE;
 	t->bc = lu->bc;
+	t->luns = 0;
+	t->counted = false;
+	t->new_mode = 0;
+	t->old_mode = 0;
 	t->flush_first = false;
 	t->flush_last = false;
 	t->total = 0;
