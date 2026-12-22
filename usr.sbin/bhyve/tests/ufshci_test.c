@@ -2141,6 +2141,766 @@ ATF_TC_BODY(reset_during_access, tc)
 	check_completed(t, 0, 0);
 }
 
+/* The result of the last next_iov() */
+static struct iovec iov[BLOCKIF_IOV_MAX + 1];
+static int iovcnt;
+static size_t iovlen;
+
+static enum ufs_xfer
+next_iov(struct tctx *t, struct ufs_task *task, size_t want)
+{
+	enum ufs_xfer error;
+	size_t sum;
+	int i;
+
+	memset(iov, 0, sizeof(iov));
+	iovcnt = -1;
+	iovlen = 1;
+	error = ufshci_task_iov(t->pi->pi_arg, task, want, iov, &iovcnt,
+	    &iovlen);
+	ATF_REQUIRE_EQ(NULL, iov[BLOCKIF_IOV_MAX].iov_base);
+	if (error != UFS_XFER_OK) {
+		ATF_CHECK_EQ(0, iovcnt);
+		ATF_CHECK_EQ(0, iovlen);
+		return (error);
+	}
+	ATF_REQUIRE(iovcnt >= 0 && iovcnt <= BLOCKIF_IOV_MAX);
+	for (i = 0, sum = 0; i < iovcnt; i++)
+		sum += iov[i].iov_len;
+	ATF_REQUIRE_EQ(iovlen, sum);
+	return (error);
+}
+
+/* Checks n entries of iov[], which are stride bytes apart in guest memory. */
+static void
+check_iov(struct tctx *t, int first, int n, uint64_t gpa, size_t len,
+    uint64_t stride)
+{
+	int i;
+
+	for (i = 0; i < n; i++, gpa += stride) {
+		ATF_REQUIRE_EQ_MSG(t_mem(t, gpa), iov[first + i].iov_base,
+		    "address of entry %d", first + i);
+		ATF_REQUIRE_EQ_MSG(len, iov[first + i].iov_len,
+		    "length of entry %d", first + i);
+	}
+}
+
+/* The PRDT of a slot, where t_nop() puts it */
+static struct ufshci_prdt_entry *
+prdt_of(struct tctx *t, int slot)
+{
+	struct ufshci_utp_xfer_req_desc *utrd = t_utrd(t, slot);
+
+	return (t_mem(t, utrd->utp_command_descriptor_base_address +
+	    utrd->prdt_offset * 4));
+}
+
+/* t_prdt() for CONFIG.2DWPRDTEN = 1 */
+static void
+prdt_2dw_fill(struct tctx *t, int slot, int n, uint64_t addr, uint64_t stride,
+    uint8_t cds, uint16_t ldbc)
+{
+	uint32_t *dw;
+	int i;
+
+	dw = (void *)prdt_of(t, slot);
+	for (i = 0; i < n; i++, addr += stride) {
+		*dw++ = addr;
+		*dw++ = addr >> 32;
+	}
+	t_utrd(t, slot)->prdt_length = n;
+	t_utrd(t, slot)->common_data_size = cds;
+	t_utrd(t, slot)->last_data_byte_count = ldbc;
+}
+
+/* A device whose slot 0 has a request.  The tests take the tasks. */
+static struct tctx *
+prdt_new(void)
+{
+	struct tctx *t;
+
+	t = t_new("");
+	ATF_REQUIRE(t != NULL);
+	t_up(t);
+	t_hold(NULL, NULL);
+	t_nop(t, 0);
+	return (t);
+}
+
+/* Rings slot 0 and returns its task. */
+static struct ufs_task *
+take_task(struct tctx *t)
+{
+	int n;
+
+	for (n = 0; t_held(n) != NULL; n++)
+		continue;
+	t_ring(t, 1);
+	ATF_REQUIRE(t_held(n) != NULL);
+	return (t_held(n));
+}
+
+static void
+complete(struct tctx *t, struct ufs_task *task)
+{
+
+	finish(t, task, UFS_OUT_RESPONSE, 0);
+	check_completed(t, 0, 0);
+}
+
+/* UFSHCI 6.1.2 */
+ATF_TC_WITHOUT_HEAD(prdt_4dw);
+ATF_TC_BODY(prdt_4dw, tc)
+{
+	struct ufshci_prdt_entry *prdt;
+	struct ufs_task *task;
+	struct tctx *t;
+
+	t = prdt_new();
+	t_prdt(t, 0, 2, T_DATA, 4096, 8192);
+	/* Only the 2DW format has these, and an entry has reserved bits. */
+	t_utrd(t, 0)->common_data_size = 0xff;
+	t_utrd(t, 0)->last_data_byte_count = 1;
+	prdt = prdt_of(t, 0);
+	prdt[1].reserved = 0xffffffff;
+	prdt[1].data_byte_count |= 0xfffc0000;
+	task = take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 8192));
+	ATF_CHECK_EQ(2, iovcnt);
+	ATF_CHECK_EQ(8192, iovlen);
+	check_iov(t, 0, 2, T_DATA, 4096, 8192);
+	/* The table ends here. */
+	ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 4096));
+	complete(t, task);
+
+	/* The largest entries, the second one is cut. */
+	t_prdt(t, 0, 2, T_DATA, 256 * 1024, 512 * 1024);
+	ATF_REQUIRE_EQ(task, take_task(t));
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 300 * 1024));
+	ATF_CHECK_EQ(2, iovcnt);
+	ATF_CHECK_EQ(300 * 1024, iovlen);
+	check_iov(t, 0, 1, T_DATA, 256 * 1024, 0);
+	check_iov(t, 1, 1, T_DATA + 512 * 1024, 44 * 1024, 0);
+	complete(t, task);
+
+	/* A new request starts at the first entry. */
+	ATF_REQUIRE_EQ(task, take_task(t));
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1, iovcnt);
+	ATF_CHECK_EQ(4096, iovlen);
+	check_iov(t, 0, 1, T_DATA, 4096, 0);
+}
+
+/* UFSHCI 5.9.1, 6.1.1 and 6.1.2 */
+ATF_TC_WITHOUT_HEAD(prdt_2dw);
+ATF_TC_BODY(prdt_2dw, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+
+	t = prdt_new();
+	t_wr(t, 0x300, 4);
+
+	prdt_2dw_fill(t, 0, 3, T_DATA, 8192, 1, 1023);
+	task = take_task(t);
+	/* The request keeps the format it was started with. */
+	t_wr(t, 0x300, 0);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 12288));
+	ATF_CHECK_EQ(3, iovcnt);
+	ATF_CHECK_EQ(12288, iovlen);
+	check_iov(t, 0, 3, T_DATA, 4096, 8192);
+	complete(t, task);
+	t_wr(t, 0x300, 4);
+
+	t_utrd(t, 0)->last_data_byte_count = 511;
+	(void)take_task(t);
+	ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 12288));
+	complete(t, task);
+
+	/* The largest sizes */
+	prdt_2dw_fill(t, 0, 2, T_DATA, 0x100000, 64, 0xffff);
+	(void)take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 512 * 1024));
+	ATF_CHECK_EQ(2, iovcnt);
+	ATF_CHECK_EQ(512 * 1024, iovlen);
+	check_iov(t, 0, 2, T_DATA, 256 * 1024, 0x100000);
+	complete(t, task);
+
+	/* CDS does not apply to the last entry, here the only one. */
+	prdt_2dw_fill(t, 0, 1, T_DATA, 0, 0, 1023);
+	(void)take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1, iovcnt);
+	check_iov(t, 0, 1, T_DATA, 4096, 0);
+	complete(t, task);
+
+	/* LDBC applies to the last entry of the table, not of a piece. */
+	prdt_2dw_fill(t, 0, 129, T_DATA, 12288, 3, 2047);
+	(void)take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 128 * 12288 + 8192));
+	ATF_CHECK_EQ(128, iovcnt);
+	ATF_CHECK_EQ(128 * 12288, iovlen);
+	check_iov(t, 0, 128, T_DATA, 12288, 12288);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 8192));
+	ATF_CHECK_EQ(1, iovcnt);
+	ATF_CHECK_EQ(8192, iovlen);
+	check_iov(t, 0, 1, T_DATA + 128 * 12288, 8192, 0);
+	ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 4096));
+}
+
+ATF_TC_WITHOUT_HEAD(prdt_split_300);
+ATF_TC_BODY(prdt_split_300, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+
+	t = prdt_new();
+	t_prdt(t, 0, 300, T_DATA, 4096, 8192);
+	task = take_task(t);
+
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 1228800));
+	ATF_CHECK_EQ(128, iovcnt);
+	ATF_CHECK_EQ(128 * 4096, iovlen);
+	check_iov(t, 0, 128, T_DATA, 4096, 8192);
+
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 172 * 4096));
+	ATF_CHECK_EQ(128, iovcnt);
+	ATF_CHECK_EQ(128 * 4096, iovlen);
+	check_iov(t, 0, 128, T_DATA + 128 * 8192, 4096, 8192);
+
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 44 * 4096));
+	ATF_CHECK_EQ(44, iovcnt);
+	ATF_CHECK_EQ(44 * 4096, iovlen);
+	check_iov(t, 0, 44, T_DATA + 256 * 8192, 4096, 8192);
+	ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 4096));
+}
+
+/* 1 MiB that starts 512 bytes after a page boundary */
+ATF_TC_WITHOUT_HEAD(prdt_unaligned_start);
+ATF_TC_BODY(prdt_unaligned_start, tc)
+{
+	struct ufshci_prdt_entry *prdt;
+	struct ufs_task *task;
+	struct tctx *t;
+	uint64_t gpa;
+
+	t = prdt_new();
+	t_prdt(t, 0, 257, T_DATA, 4096, 8192);
+	prdt = prdt_of(t, 0);
+	prdt[0].data_base_address += 512;
+	prdt[0].data_byte_count = 3584 - 1;
+	prdt[256].data_byte_count = 512 - 1;
+	task = take_task(t);
+
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 1048576));
+	ATF_CHECK_EQ(128, iovcnt);
+	ATF_CHECK_EQ(520192, iovlen);	/* 3584 + 127 * 4096, rounded down */
+	check_iov(t, 0, 1, T_DATA + 512, 3584, 0);
+	check_iov(t, 1, 126, T_DATA + 8192, 4096, 8192);
+	gpa = T_DATA + 127 * 8192;
+	check_iov(t, 127, 1, gpa, 512, 0);
+
+	/* An entry is read once, so the guest can no longer change these. */
+	memset(prdt, 0xff, 128 * sizeof(*prdt));
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 1048576 - 520192));
+	ATF_CHECK_EQ(128, iovcnt);
+	ATF_CHECK_EQ(520192, iovlen);
+	check_iov(t, 0, 1, gpa + 512, 3584, 0);
+	check_iov(t, 1, 126, gpa + 8192, 4096, 8192);
+	gpa += 127 * 8192;
+	check_iov(t, 127, 1, gpa, 512, 0);
+
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 8192));
+	ATF_CHECK_EQ(3, iovcnt);
+	ATF_CHECK_EQ(8192, iovlen);
+	check_iov(t, 0, 1, gpa + 512, 3584, 0);
+	check_iov(t, 1, 1, gpa + 8192, 4096, 0);
+	check_iov(t, 2, 1, gpa + 2 * 8192, 512, 0);
+	ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 4096));
+}
+
+/* 128 entries that hold less than one block */
+ATF_TC_WITHOUT_HEAD(prdt_tiny);
+ATF_TC_BODY(prdt_tiny, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+	uint8_t *guest;
+	int i, to_guest;
+
+	t = prdt_new();
+	guest = t_mem(t, T_DATA);
+	for (to_guest = 0; to_guest < 2; to_guest++) {
+		t_prdt(t, 0, 1024, T_DATA, 4, 8);
+		task = take_task(t);
+		for (i = 0; i < 4096; i++)
+			task->bounce[i] = to_guest ? i % 251 : 0xee;
+		for (i = 0; i < 8192; i++)
+			guest[i] = to_guest ? 0xee : i % 251;
+
+		/* The rounding to 0 must not lose the entries. */
+		for (i = 0; i < 2; i++) {
+			ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+			ATF_CHECK_EQ(0, iovcnt);
+			ATF_CHECK_EQ(0, iovlen);
+		}
+		ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg,
+		    task, task->bounce, 4096, to_guest));
+		for (i = 0; i < 4096; i++) {
+			ATF_REQUIRE_EQ_MSG(to_guest ? i % 251 :
+			    (i / 4 * 8 + i % 4) % 251, task->bounce[i],
+			    "byte %d", i);
+			ATF_REQUIRE_EQ_MSG(task->bounce[i],
+			    guest[i / 4 * 8 + i % 4], "byte %d", i);
+			if (to_guest)
+				ATF_REQUIRE_EQ(0xee,
+				    guest[i / 4 * 8 + 4 + i % 4]);
+		}
+		ATF_CHECK_EQ(UFS_XFER_SHORT, ufshci_task_copy(t->pi->pi_arg,
+		    task, task->bounce, 1, to_guest));
+		complete(t, task);
+	}
+}
+
+/* Both functions move one position, by any number of bytes. */
+ATF_TC_WITHOUT_HEAD(prdt_mixed);
+ATF_TC_BODY(prdt_mixed, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+	uint8_t buf[8192];
+	uint8_t *guest;
+	int i;
+
+	t = prdt_new();
+	t_prdt(t, 0, 3, T_DATA, 8192, 16384);
+	guest = t_mem(t, T_DATA);
+	for (i = 0; i < 3 * 16384; i++)
+		guest[i] = i % 251;
+	task = take_task(t);
+
+	/* want ends in the middle of an entry. */
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1, iovcnt);
+	ATF_CHECK_EQ(4096, iovlen);
+	check_iov(t, 0, 1, T_DATA, 4096, 0);
+
+	/* Less than a block, from an entry that has more */
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4095));
+	ATF_CHECK_EQ(0, iovcnt);
+	ATF_CHECK_EQ(0, iovlen);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg, task, buf,
+	    0, false));
+	ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg, task, buf,
+	    5, false));
+	ATF_CHECK_EQ(0, memcmp(buf, guest + 4096, 5));
+
+	/* The rest of entry 0 and the start of entry 1 */
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 8191));
+	ATF_CHECK_EQ(2, iovcnt);
+	ATF_CHECK_EQ(4096, iovlen);
+	check_iov(t, 0, 1, T_DATA + 4096 + 5, 4091, 0);
+	check_iov(t, 1, 1, T_DATA + 16384, 5, 0);
+
+	/* A copy to the guest from entry 1 into entry 2 */
+	memset(buf, 0xee, sizeof(buf));
+	ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg, task, buf,
+	    8192, true));
+	ATF_CHECK_EQ((16384 + 4) % 251, guest[16384 + 4]);
+	ATF_CHECK_EQ(0, memcmp(buf, guest + 16384 + 5, 8187));
+	ATF_CHECK_EQ((16384 + 8192) % 251, guest[16384 + 8192]);
+	ATF_CHECK_EQ(0, memcmp(buf, guest + 32768, 5));
+	ATF_CHECK_EQ((32768 + 5) % 251, guest[32768 + 5]);
+
+	/* 8187 bytes are left, so the copy ends early, after moving them. */
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1, iovcnt);
+	check_iov(t, 0, 1, T_DATA + 32768 + 5, 4096, 0);
+	memset(buf, 0, sizeof(buf));
+	ATF_CHECK_EQ(UFS_XFER_SHORT, ufshci_task_copy(t->pi->pi_arg, task, buf,
+	    4092, false));
+	ATF_CHECK_EQ(0, memcmp(buf, guest + 32768 + 5 + 4096, 4091));
+	ATF_CHECK_EQ(0, buf[4091]);
+}
+
+/*
+ * Runs the request in slot 0 and moves want bytes with ufshci_task_iov() or
+ * ufshci_task_copy(), which must fail with error.
+ */
+static void
+check_xfer_error(struct tctx *t, bool copy, size_t want, enum ufs_xfer error)
+{
+	static uint8_t buf[16384];
+	struct ufs_task *task;
+	uint8_t ocs;
+
+	ATF_REQUIRE(want <= sizeof(buf));
+	t_utrd(t, 0)->overall_command_status = 0x0f;
+	task = take_task(t);
+	ATF_CHECK_EQ(error, copy ?
+	    ufshci_task_copy(t->pi->pi_arg, task, buf, want, true) :
+	    next_iov(t, task, want));
+
+	if (error != UFS_XFER_BUS_ERROR) {
+		ATF_CHECK_EQ(0, t_rd(t, 0x20) & (1u << 17));
+		ATF_CHECK_EQ(1, t_rd(t, 0x60));
+		ocs = error == UFS_XFER_BAD_PRDT ? 0x02 : 0x03;
+		finish(t, task, UFS_OUT_OCS, ocs);
+		check_completed(t, 0, ocs);
+		return;
+	}
+	ATF_CHECK_EQ(1u << 17, t_rd(t, 0x20) & (1u << 17));	/* SBFES */
+	ATF_CHECK_EQ(0, t_rd(t, 0x60));
+	ATF_CHECK_EQ(0, t_rd(t, 0x80));
+	finish(t, task, UFS_OUT_ABORTED, 0);
+	check_unanswered(t, 0);
+	t_wr(t, 0x34, 0);
+	t_up(t);
+}
+
+ATF_TC_WITHOUT_HEAD(prdt_errors);
+ATF_TC_BODY(prdt_errors, tc)
+{
+	struct ufshci_prdt_entry *prdt;
+	struct tctx *t;
+	uint32_t low;
+	int copy;
+
+	t = prdt_new();
+	prdt = prdt_of(t, 0);
+	for (copy = 0; copy < 2; copy++) {
+		/* Hash value entries (bit 0), and addresses not aligned */
+		for (low = 1; low < 4; low++) {
+			t_prdt(t, 0, 2, T_DATA, 4096, 8192);
+			prdt[1].data_base_address |= low;
+			check_xfer_error(t, copy, 8192, UFS_XFER_BAD_PRDT);
+		}
+
+		/* A table that is too short, or empty */
+		t_prdt(t, 0, 2, T_DATA, 4096, 8192);
+		check_xfer_error(t, copy, 12288, UFS_XFER_SHORT);
+		t_prdt(t, 0, 0, 0, 0, 0);
+		check_xfer_error(t, copy, 4096, UFS_XFER_SHORT);
+
+		/* The first address after guest memory, and one of 64 bits */
+		t_prdt(t, 0, 2, T_MEM_SIZE - 4096, 4096, 4096);
+		check_xfer_error(t, copy, 8192, UFS_XFER_BUS_ERROR);
+		t_prdt(t, 0, 1, 2 * T_HIGH + T_DATA, 4096, 0);
+		check_xfer_error(t, copy, 4096, UFS_XFER_BUS_ERROR);
+
+		/* An entry that ends 4 bytes after guest memory */
+		t_prdt(t, 0, 1, T_MEM_SIZE - 4092, 4096, 0);
+		check_xfer_error(t, copy, 4096, UFS_XFER_BUS_ERROR);
+		/* One that wraps around to address 0 */
+		t_prdt(t, 0, 1, -4096ull, 8192, 0);
+		check_xfer_error(t, copy, 8192, UFS_XFER_BUS_ERROR);
+	}
+}
+
+/* Bits 1:0 of a byte count are read as 11b, whatever the guest wrote. */
+ATF_TC_WITHOUT_HEAD(prdt_low_bits);
+ATF_TC_BODY(prdt_low_bits, tc)
+{
+	struct ufshci_prdt_entry *prdt;
+	struct ufs_task *task;
+	struct tctx *t;
+	uint8_t buf[3 * 64 + 1];
+	uint8_t *guest;
+	uint32_t low;
+	int i, to_guest;
+
+	t = prdt_new();
+	prdt = prdt_of(t, 0);
+	guest = t_mem(t, T_DATA);
+	for (low = 0; low < 3; low++) {
+		/* Every entry, not only the last one */
+		t_prdt(t, 0, 3, T_DATA, 4096, 8192);
+		for (i = 0; i < 3; i++)
+			prdt[i].data_byte_count = 0xffc | low;
+		task = take_task(t);
+		ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 12288));
+		ATF_CHECK_EQ(3, iovcnt);
+		ATF_CHECK_EQ(12288, iovlen);
+		check_iov(t, 0, 3, T_DATA, 4096, 8192);
+		ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 4096));
+		complete(t, task);
+
+		/* The largest length is still 256 KiB, the smallest is 4. */
+		t_prdt(t, 0, 2, T_DATA, 4, 512 * 1024);
+		prdt[0].data_byte_count = 0xfffffffc | low;
+		prdt[1].data_byte_count = low;
+		(void)take_task(t);
+		ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 256 * 1024));
+		ATF_CHECK_EQ(1, iovcnt);
+		check_iov(t, 0, 1, T_DATA, 256 * 1024, 0);
+		ATF_CHECK_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg,
+		    task, buf, 4, false));
+		ATF_CHECK_EQ(UFS_XFER_SHORT, ufshci_task_copy(t->pi->pi_arg,
+		    task, buf, 1, false));
+		complete(t, task);
+
+		/* Two buffers at the very end of guest memory */
+		t_prdt(t, 0, 2, T_MEM_SIZE - 4096, 4096, 4092);
+		prdt[0].data_byte_count = 0xffc | low;
+		prdt[1].data_byte_count = low;
+		(void)take_task(t);
+		ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+		ATF_CHECK_EQ(1, iovcnt);
+		check_iov(t, 0, 1, T_MEM_SIZE - 4096, 4096, 0);
+		ATF_CHECK_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg,
+		    task, buf, 4, false));
+		ATF_CHECK_EQ(0, t_rd(t, 0x20) & (1u << 17));
+		complete(t, task);
+
+		/* A copy moves what the caller asks for, here 190 bytes. */
+		for (to_guest = 0; to_guest < 2; to_guest++) {
+			t_prdt(t, 0, 3, T_DATA, 64, 128);
+			for (i = 0; i < 3; i++)
+				prdt[i].data_byte_count = 60 | low;
+			for (i = 0; i < 3 * 128; i++)
+				guest[i] = to_guest ? 0xee : i % 251;
+			for (i = 0; i < (int)sizeof(buf); i++)
+				buf[i] = to_guest ? i % 251 : 0xee;
+			(void)take_task(t);
+			ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(
+			    t->pi->pi_arg, task, buf, 190, to_guest));
+			for (i = 0; i < 190; i++)
+				ATF_REQUIRE_EQ_MSG(buf[i],
+				    guest[i / 64 * 128 + i % 64], "byte %d", i);
+			for (; i < (int)sizeof(buf); i++)
+				ATF_REQUIRE_EQ(to_guest ? i : 0xee, buf[i]);
+			for (i = 0; i < 3 * 128; i++) {
+				if (i % 128 < 64 && i < 2 * 128 + 62)
+					continue;
+				ATF_REQUIRE_EQ_MSG(to_guest ? 0xee : i % 251,
+				    guest[i], "guest byte %d", i);
+			}
+			/* 2 bytes are left. */
+			ATF_CHECK_EQ(UFS_XFER_SHORT, ufshci_task_copy(
+			    t->pi->pi_arg, task, buf, 3, to_guest));
+			complete(t, task);
+		}
+	}
+}
+
+/* Only the values 1 to 64 of CDS are valid, UFSHCI 6.1.1. */
+ATF_TC_WITHOUT_HEAD(prdt_2dw_errors);
+ATF_TC_BODY(prdt_2dw_errors, tc)
+{
+	static const uint8_t cds[] = { 0, 65, 0xff };
+	struct tctx *t;
+	size_t i;
+	int copy;
+
+	t = prdt_new();
+	t_wr(t, 0x300, 4);
+	for (copy = 0; copy < 2; copy++) {
+		for (i = 0; i < nitems(cds); i++) {
+			prdt_2dw_fill(t, 0, 2, T_DATA, 8192, cds[i], 1023);
+			check_xfer_error(t, copy, 4096, UFS_XFER_BAD_PRDT);
+		}
+		prdt_2dw_fill(t, 0, 2, T_DATA + 1, 8192, 1, 1023);
+		check_xfer_error(t, copy, 4096, UFS_XFER_BAD_PRDT);
+		prdt_2dw_fill(t, 0, 3, T_DATA, 8192, 1, 511);
+		check_xfer_error(t, copy, 12288, UFS_XFER_SHORT);
+	}
+}
+
+/* An entry matters only when the transfer reaches it. */
+ATF_TC_WITHOUT_HEAD(prdt_late_error);
+ATF_TC_BODY(prdt_late_error, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+
+	t = prdt_new();
+	t_prdt(t, 0, 4, T_DATA, 4096, 8192);
+	prdt_of(t, 0)[1].data_base_address = T_MEM_SIZE;
+	prdt_of(t, 0)[2].data_base_address |= 1;
+	task = take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1, iovcnt);
+	check_iov(t, 0, 1, T_DATA, 4096, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x20) & (1u << 17));
+	ATF_CHECK_EQ(UFS_XFER_BUS_ERROR, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1u << 17, t_rd(t, 0x20) & (1u << 17));
+}
+
+/* Moves the PRDT of slot 0 to gpa, with the command descriptor before it. */
+static void
+move_prdt(struct tctx *t, uint64_t gpa, size_t size)
+{
+	struct ufshci_utp_xfer_req_desc *utrd = t_utrd(t, 0);
+	uint64_t ucd;
+
+	/* An all-zero request UPIU is a NOP OUT. */
+	ucd = rounddown2(gpa - UFSHCI_UTP_XFER_REQ_SIZE, 128);
+	memcpy(t_mem(t, gpa), prdt_of(t, 0), size);
+	utrd->utp_command_descriptor_base_address = ucd;
+	utrd->prdt_offset = (gpa - ucd) / 4;
+}
+
+ATF_TC_WITHOUT_HEAD(prdt_table_end);
+ATF_TC_BODY(prdt_table_end, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+
+	/* The last byte of the table is the last byte of guest memory. */
+	t = prdt_new();
+	t_prdt(t, 0, 2, T_DATA, 4096, 8192);
+	move_prdt(t, T_MEM_SIZE - 32, 32);
+	task = take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 8192));
+	ATF_CHECK_EQ(2, iovcnt);
+	check_iov(t, 0, 2, T_DATA, 4096, 8192);
+	complete(t, task);
+
+	t_utrd(t, 0)->prdt_length = 3;
+	check_xfer_error(t, false, 12288, UFS_XFER_BUS_ERROR);
+	check_xfer_error(t, true, 12288, UFS_XFER_BUS_ERROR);
+
+	/* 2 entries of 8 bytes */
+	t_nop(t, 0);
+	t_wr(t, 0x300, 4);
+	prdt_2dw_fill(t, 0, 2, T_DATA, 8192, 1, 1023);
+	move_prdt(t, T_MEM_SIZE - 16, 16);
+	(void)take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 8192));
+	ATF_CHECK_EQ(2, iovcnt);
+	check_iov(t, 0, 2, T_DATA, 4096, 8192);
+	complete(t, task);
+	t_wr(t, 0x300, 0);
+
+	/* No more than 128 entries are read ahead. */
+	t_nop(t, 0);
+	t_prdt(t, 0, 128, T_DATA, 4096, 8192);
+	move_prdt(t, T_MEM_SIZE - 128 * 16, 128 * 16);
+	t_utrd(t, 0)->prdt_length = 0xffff;
+	(void)take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 129 * 4096));
+	ATF_CHECK_EQ(128, iovcnt);
+	check_iov(t, 0, 128, T_DATA, 4096, 8192);
+	ATF_CHECK_EQ(0, t_rd(t, 0x20) & (1u << 17));
+	ATF_CHECK_EQ(UFS_XFER_BUS_ERROR, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1u << 17, t_rd(t, 0x20) & (1u << 17));
+}
+
+/* The table and the data above 4 GiB */
+ATF_TC_WITHOUT_HEAD(prdt_high_memory);
+ATF_TC_BODY(prdt_high_memory, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+	uint32_t value;
+
+	t = prdt_new();
+	t_wr(t, 0x34, 0);
+	t->base = T_HIGH;
+	t_up(t);
+	t_nop(t, 0);
+	t_prdt(t, 0, 2, T_HIGH + T_DATA, 4096, 8192);
+	*(uint32_t *)t_mem(t, T_HIGH + T_DATA + 8192) = 0x12345678;
+	task = take_task(t);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task, 4096));
+	ATF_CHECK_EQ(1, iovcnt);
+	check_iov(t, 0, 1, T_HIGH + T_DATA, 4096, 0);
+	ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg, task,
+	    &value, sizeof(value), false));
+	ATF_CHECK_EQ(0x12345678, value);
+	complete(t, task);
+}
+
+/* A task from before a reset reports no bus error. */
+ATF_TC_WITHOUT_HEAD(prdt_reset);
+ATF_TC_BODY(prdt_reset, tc)
+{
+	struct ufs_task *task;
+	struct tctx *t;
+	uint8_t buf[4];
+
+	t = prdt_new();
+	t_prdt(t, 0, 1, T_MEM_SIZE, 4096, 0);
+	task = take_task(t);
+	t_wr(t, 0x34, 0);
+	t_up(t);
+	ATF_CHECK_EQ(UFS_XFER_BUS_ERROR, next_iov(t, task, 4096));
+	finish(t, task, UFS_OUT_ABORTED, 0);
+	check_after_reset(t);
+
+	/* The second entry of the table is outside guest memory. */
+	t_prdt(t, 0, 1, T_DATA, 4096, 0);
+	move_prdt(t, T_MEM_SIZE - 16, 16);
+	t_utrd(t, 0)->prdt_length = 2;
+	(void)take_task(t);
+	t_wr(t, 0x34, 0);
+	t_up(t);
+	ATF_CHECK_EQ(UFS_XFER_BUS_ERROR, ufshci_task_copy(t->pi->pi_arg, task,
+	    buf, sizeof(buf), false));
+	finish(t, task, UFS_OUT_ABORTED, 0);
+	check_after_reset(t);
+}
+
+/* The longest table, 1 MiB */
+ATF_TC_WITHOUT_HEAD(prdt_65535);
+ATF_TC_BODY(prdt_65535, tc)
+{
+	const int n = 65535;
+	struct ufshci_prdt_entry *prdt;
+	struct ufs_task *task;
+	struct tctx *t;
+	uint32_t copied[1024];
+	uint32_t *data;
+	int block, calls, i, j;
+
+	t = prdt_new();
+	/* Entry i points to a Dword with the value i. */
+	prdt = t_mem(t, T_DATA + 1024);
+	data = t_mem(t, 2 * T_DATA);
+	memset(prdt, 0, n * sizeof(*prdt));
+	for (i = 0; i < n; i++) {
+		data[i] = i;
+		prdt[i].data_base_address = 2 * T_DATA + i * 4;
+		prdt[i].data_byte_count = 4 - 1;
+	}
+	t_utrd(t, 0)->utp_command_descriptor_base_address = T_DATA;
+	t_utrd(t, 0)->prdt_offset = 1024 / 4;
+	t_utrd(t, 0)->prdt_length = n;
+	task = take_task(t);
+	for (i = 0; i < n; i += 1024) {
+		ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg,
+		    task, copied, MIN(1024, n - i) * 4, false));
+		for (j = 0; j < MIN(1024, n - i); j++)
+			ATF_REQUIRE_EQ_MSG((uint32_t)(i + j), copied[j],
+			    "entry %d", i + j);
+	}
+	ATF_CHECK_EQ(UFS_XFER_SHORT, ufshci_task_copy(t->pi->pi_arg, task,
+	    copied, 4, false));
+	complete(t, task);
+
+	/* 65,535 * 100 bytes are 1599 blocks and 3996 bytes. */
+	for (i = 0; i < n; i++)
+		prdt[i].data_byte_count = 100 - 1;
+	(void)take_task(t);
+	calls = 0;
+	for (block = 0; block < 1599; block += iovlen / 4096) {
+		ATF_REQUIRE_EQ(UFS_XFER_OK, next_iov(t, task,
+		    (1599 - block) * 4096));
+		ATF_REQUIRE(iovcnt > 2);
+		i = block * 4096 / 100;
+		j = block * 4096 % 100;
+		check_iov(t, 0, 1, 2 * T_DATA + i * 4 + j, 100 - j, 0);
+		check_iov(t, 1, iovcnt - 2, 2 * T_DATA + (i + 1) * 4, 100, 4);
+		calls++;
+	}
+	ATF_CHECK_EQ(1599, block);
+	ATF_CHECK_EQ(1599 / 3, calls);	/* 128 * 100 bytes, rounded down */
+	ATF_REQUIRE_EQ(UFS_XFER_OK, ufshci_task_copy(t->pi->pi_arg, task,
+	    copied, 3996, false));
+	ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 4096));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, pci_identity);
@@ -2192,6 +2952,21 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, bus_error_late);
 	ATF_TP_ADD_TC(tp, reset_outstanding);
 	ATF_TP_ADD_TC(tp, reset_during_access);
+
+	ATF_TP_ADD_TC(tp, prdt_4dw);
+	ATF_TP_ADD_TC(tp, prdt_2dw);
+	ATF_TP_ADD_TC(tp, prdt_split_300);
+	ATF_TP_ADD_TC(tp, prdt_unaligned_start);
+	ATF_TP_ADD_TC(tp, prdt_tiny);
+	ATF_TP_ADD_TC(tp, prdt_mixed);
+	ATF_TP_ADD_TC(tp, prdt_errors);
+	ATF_TP_ADD_TC(tp, prdt_low_bits);
+	ATF_TP_ADD_TC(tp, prdt_2dw_errors);
+	ATF_TP_ADD_TC(tp, prdt_late_error);
+	ATF_TP_ADD_TC(tp, prdt_table_end);
+	ATF_TP_ADD_TC(tp, prdt_high_memory);
+	ATF_TP_ADD_TC(tp, prdt_reset);
+	ATF_TP_ADD_TC(tp, prdt_65535);
 
 	return (atf_no_error());
 }

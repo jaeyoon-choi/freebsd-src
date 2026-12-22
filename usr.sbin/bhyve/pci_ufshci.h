@@ -12,12 +12,15 @@
 
 #include <sys/types.h>
 #include <sys/nv.h>
+#include <sys/uio.h>
 
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #include <dev/ufshci/ufshci.h>
+
+#include "block_if.h"
 
 #define	UFSHCI_NUTRS		32
 #define	UFSHCI_NUTMRS		8
@@ -66,16 +69,36 @@ enum ufs_outcome {
 	UFS_OUT_ABORTED,	/* removed, nothing is written to the guest */
 };
 
+enum ufs_xfer {
+	UFS_XFER_OK,
+	UFS_XFER_BAD_PRDT,	/* OCS 02h */
+	UFS_XFER_SHORT,		/* OCS 03h */
+	UFS_XFER_BUS_ERROR,	/* IS.SBFES, raised by the controller */
+};
+
+/* The part of a PRDT entry that is not used yet.  len is 0 if it is invalid. */
+struct ufs_seg {
+	uint64_t	addr;
+	uint32_t	len;
+};
+
 struct ufs_task {
 	uint8_t		req[UFSHCI_UTP_XFER_REQ_SIZE];
 	uint8_t		resp[UFSHCI_UTP_XFER_RESP_SIZE];
 	uint16_t	resp_len;
 	enum ufs_outcome outcome;
 	uint8_t		ocs;
+	uint8_t		*bounce;	/* UFS_BLOCK_SIZE bytes */
 
 	/* Controller private */
 	struct ufshci_utp_xfer_req_desc utrd;	/* copy of the guest's */
 	struct ufshci_utp_xfer_req_desc *guest_utrd;	/* to write the OCS */
+	/* The transfer position: segs[], then the PRDT from prdt_next on */
+	struct ufs_seg	segs[BLOCKIF_IOV_MAX];
+	int		seg;		/* first one that is left */
+	int		nsegs;
+	int		prdt_next;
+	bool		prdt_2dw;	/* CONFIG.2DWPRDTEN of the request */
 };
 
 /* Device layer, called by the controller.  The nvlist must have "ser". */
@@ -87,6 +110,26 @@ void	ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
  * may use the task for a new request before ufshci_task_done() returns.
  */
 void	ufshci_task_done(struct pci_ufshci_softc *, struct ufs_task *);
+/*
+ * These two walk the data buffer of the task from its start and share the
+ * position.  Only one thread at a time may call them for a task.  After an
+ * error the task has to end, with UFS_OUT_ABORTED for UFS_XFER_BUS_ERROR,
+ * which the controller has already handled.
+ *
+ * ufshci_task_iov() returns the next piece, up to BLOCKIF_IOV_MAX entries.
+ * want is the number of bytes left, a nonzero multiple of UFS_BLOCK_SIZE.
+ * *len is rounded down to UFS_BLOCK_SIZE.  When that gives 0, *iovcnt is 0 and
+ * the caller moves one block with bounce and ufshci_task_copy().  An error also
+ * sets both to 0, and it can come after earlier pieces were moved.
+ *
+ * ufshci_task_copy() moves exactly len bytes.  For UFS_XFER_SHORT it has moved
+ * all bytes that the PRDT had left.  After another error it may have moved a
+ * part of the data.
+ */
+enum ufs_xfer ufshci_task_iov(struct pci_ufshci_softc *, struct ufs_task *,
+	    size_t want, struct iovec *, int *iovcnt, size_t *len);
+enum ufs_xfer ufshci_task_copy(struct pci_ufshci_softc *, struct ufs_task *,
+	    void *buf, size_t len, bool to_guest);
 
 /*
  * Query and SCSI, called by the device layer.  ufs_query_exec() only fills in

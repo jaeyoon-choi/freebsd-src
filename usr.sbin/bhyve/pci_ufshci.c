@@ -7,7 +7,7 @@
 
 /*
  * UFS host controller (UFSHCI 4.1) emulation: PCI interface, registers, UIC
- * commands, interrupts and the transfer request list.
+ * commands, interrupts, the transfer request list and the PRDT.
  */
 
 #include <sys/param.h>
@@ -60,6 +60,13 @@
 /* The address bits of UTRLBA and of a UTRD, sections 5.4.1 and 6.1.1 */
 #define	UFSHCI_LIST_BASE_MASK		0xfffffc00u
 #define	UFSHCI_UCD_BASE_MASK		0xffffff80u
+
+/* PRDT entries and their lengths, sections 6.1.1 and 6.1.2 */
+#define	UFSHCI_PRDT_DBC_MASK		0x3ffffu
+#define	UFSHCI_PRDT_DBC_LOW_BITS	0x3u
+#define	UFSHCI_PRDT_2DW_SIZE		8
+#define	UFSHCI_CDS_UNIT			4096
+#define	UFSHCI_CDS_MAX			64
 
 #define	UFSHCI_HCS_LISTS_READY	\
 	(UFSHCIM(UFSHCI_HCS_REG_UTRLRDY) | UFSHCIM(UFSHCI_HCS_REG_UTMRLRDY))
@@ -424,6 +431,169 @@ ufshci_task_done(struct pci_ufshci_softc *sc, struct ufs_task *t)
 	pthread_mutex_unlock(&sc->mtx);
 }
 
+/* Maps the PRDT or data of a task.  Returns NULL after handling a bus error. */
+static void *
+ufshci_task_map(struct pci_ufshci_softc *sc, const struct ufs_task *t,
+    uint64_t gpa, size_t len)
+{
+	void *addr;
+
+	addr = vm_map_gpa(sc->pi->pi_vmctx, gpa, len);
+	if (addr == NULL)
+		ufshci_bus_error(sc, ufshci_task_bit(sc, t));
+	return (addr);
+}
+
+/* Section 6.1.2.  An invalid entry gets a length of 0. */
+static struct ufs_seg
+ufshci_decode_prdt(const struct ufs_task *t, int index,
+    const struct ufshci_prdt_entry *entry)
+{
+	struct ufs_seg seg;
+
+	seg.addr = (uint64_t)entry->data_base_address_upper << 32 |
+	    entry->data_base_address;
+	/*
+	 * Bits 1:0 shall be 11b.  The standard does not say what a controller
+	 * does with other values.
+	 */
+	if (!t->prdt_2dw)
+		seg.len = ((entry->data_byte_count & UFSHCI_PRDT_DBC_MASK) |
+		    UFSHCI_PRDT_DBC_LOW_BITS) + 1;
+	else if (index == t->utrd.prdt_length - 1)
+		seg.len = (t->utrd.last_data_byte_count + 1) * 4;
+	else if (t->utrd.common_data_size <= UFSHCI_CDS_MAX)
+		seg.len = t->utrd.common_data_size * UFSHCI_CDS_UNIT;
+	else
+		seg.len = 0;
+
+	/* Bit 0 of the address marks a hash entry, which needs CAP.CS. */
+	if (seg.addr % 4 != 0)
+		seg.len = 0;
+	return (seg);
+}
+
+/*
+ * Fills up segs[] with the next PRDT entries.  Every entry is read only once,
+ * because the guest can change it at any time.
+ */
+static enum ufs_xfer
+ufshci_task_read_prdt(struct pci_ufshci_softc *sc, struct ufs_task *t)
+{
+	struct ufshci_prdt_entry entry;
+	const uint8_t *prdt;
+	size_t size;
+	int n;
+
+	memmove(t->segs, &t->segs[t->seg], t->nsegs * sizeof(t->segs[0]));
+	t->seg = 0;
+	n = MIN(t->utrd.prdt_length - t->prdt_next,
+	    BLOCKIF_IOV_MAX - t->nsegs);
+	if (n == 0)
+		return (UFS_XFER_OK);
+
+	size = t->prdt_2dw ? UFSHCI_PRDT_2DW_SIZE : sizeof(entry);
+	/* The request UPIU was mapped, so the sum cannot wrap. */
+	prdt = ufshci_task_map(sc, t, ufshci_task_ucd(t) +
+	    t->utrd.prdt_offset * 4 + t->prdt_next * size, n * size);
+	if (prdt == NULL)
+		return (UFS_XFER_BUS_ERROR);
+	for (; n > 0; n--, prdt += size) {
+		memcpy(&entry, prdt, size);
+		t->segs[t->nsegs++] = ufshci_decode_prdt(t, t->prdt_next++,
+		    &entry);
+	}
+	return (UFS_XFER_OK);
+}
+
+/*
+ * Maps at most max bytes of the first entry in segs[] and advances the
+ * position past them.
+ */
+static enum ufs_xfer
+ufshci_task_advance(struct pci_ufshci_softc *sc, struct ufs_task *t, size_t max,
+    struct iovec *iov)
+{
+	struct ufs_seg *seg = &t->segs[t->seg];
+
+	if (seg->len == 0)
+		return (UFS_XFER_BAD_PRDT);
+	iov->iov_len = MIN(max, seg->len);
+	iov->iov_base = ufshci_task_map(sc, t, seg->addr, iov->iov_len);
+	if (iov->iov_base == NULL)
+		return (UFS_XFER_BUS_ERROR);
+
+	seg->addr += iov->iov_len;
+	seg->len -= iov->iov_len;
+	if (seg->len == 0) {
+		t->seg++;
+		t->nsegs--;
+	}
+	return (UFS_XFER_OK);
+}
+
+enum ufs_xfer
+ufshci_task_iov(struct pci_ufshci_softc *sc, struct ufs_task *t, size_t want,
+    struct iovec *iov, int *iovcnt, size_t *len)
+{
+	enum ufs_xfer error;
+	size_t done, total;
+	int i;
+
+	*iovcnt = 0;
+	*len = 0;
+	error = ufshci_task_read_prdt(sc, t);
+	if (error != UFS_XFER_OK)
+		return (error);
+
+	total = 0;
+	for (i = 0; i < t->nsegs && total < want; i++) {
+		if (t->segs[i].len == 0)
+			return (UFS_XFER_BAD_PRDT);
+		total += t->segs[i].len;
+	}
+	if (total < want && t->prdt_next == t->utrd.prdt_length)
+		return (UFS_XFER_SHORT);
+
+	total = rounddown2(MIN(total, want), UFS_BLOCK_SIZE);
+	i = 0;
+	for (done = 0; done < total; done += iov[i++].iov_len) {
+		error = ufshci_task_advance(sc, t, total - done, &iov[i]);
+		if (error != UFS_XFER_OK)
+			return (error);
+	}
+	*iovcnt = i;
+	*len = total;
+	return (UFS_XFER_OK);
+}
+
+enum ufs_xfer
+ufshci_task_copy(struct pci_ufshci_softc *sc, struct ufs_task *t, void *buf,
+    size_t len, bool to_guest)
+{
+	struct iovec iov;
+	enum ufs_xfer error;
+	uint8_t *p;
+
+	for (p = buf; len > 0; p += iov.iov_len, len -= iov.iov_len) {
+		if (t->nsegs == 0) {
+			error = ufshci_task_read_prdt(sc, t);
+			if (error != UFS_XFER_OK)
+				return (error);
+			if (t->nsegs == 0)
+				return (UFS_XFER_SHORT);
+		}
+		error = ufshci_task_advance(sc, t, len, &iov);
+		if (error != UFS_XFER_OK)
+			return (error);
+		if (to_guest)
+			memcpy(iov.iov_base, p, iov.iov_len);
+		else
+			memcpy(p, iov.iov_base, iov.iov_len);
+	}
+	return (UFS_XFER_OK);
+}
+
 /*
  * Copies the request UPIU with its data segment, as far as req[] can hold it,
  * and clears the rest of req[].  Returns false when it is not in guest memory.
@@ -464,7 +634,12 @@ pci_ufshci_start_slot(struct pci_ufshci_softc *sc, int slot)
 	pthread_mutex_lock(&sc->mtx);
 	utrl = (uint64_t)sc->regs.utrlbau << 32 | sc->regs.utrlba;
 	stale = (sc->stale & bit) != 0;
+	/* The guest must not change it while a request runs, section 5.9.1. */
+	t->prdt_2dw = (sc->regs.config & UFSHCI_CONFIG_2DWPRDTEN) != 0;
 	pthread_mutex_unlock(&sc->mtx);
+	t->prdt_next = 0;
+	t->seg = 0;
+	t->nsegs = 0;
 
 	/* What the task ends with when it is not handed to the device. */
 	t->outcome = UFS_OUT_ABORTED;
@@ -682,10 +857,18 @@ static int
 pci_ufshci_init(struct pci_devinst *pi, nvlist_t *nvl)
 {
 	struct pci_ufshci_softc *sc;
+	uint8_t *bounce;
+	int i;
 
 	sc = calloc(1, sizeof(*sc));
-	if (sc == NULL)
+	bounce = calloc(UFSHCI_NUTRS, UFS_BLOCK_SIZE);
+	if (sc == NULL || bounce == NULL) {
+		free(bounce);
+		free(sc);
 		return (-1);
+	}
+	for (i = 0; i < UFSHCI_NUTRS; i++)
+		sc->tasks[i].bounce = bounce + i * UFS_BLOCK_SIZE;
 	sc->pi = pi;
 	pi->pi_arg = sc;
 	pthread_mutex_init(&sc->mtx, NULL);
@@ -715,6 +898,7 @@ pci_ufshci_init(struct pci_devinst *pi, nvlist_t *nvl)
 
 fail:
 	pthread_mutex_destroy(&sc->mtx);
+	free(bounce);
 	free(sc);
 	return (-1);
 }
