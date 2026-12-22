@@ -129,6 +129,9 @@ ufs_scsi_init_lu(struct ufs_lu *lu, uint8_t lun, uint8_t kind,
 	lu->mode_saved = ufs_mode_default;
 	TAILQ_INIT(&lu->waiting);
 	TAILQ_INIT(&lu->running);
+	TAILQ_INIT(&lu->tms);
+	TAILQ_INIT(&lu->aborted);
+	TAILQ_INIT(&lu->ending);
 }
 
 void
@@ -1351,6 +1354,7 @@ ufs_scsi_enqueue(struct ufs_lu *lu, struct ufs_task *t)
 	struct ufs_task *next;
 
 	pthread_mutex_lock(&lu->mtx);
+	t->seq = lu->next_seq++;
 	next = NULL;
 	if (t->attr == UFS_ATTR_HEAD_OF_QUEUE)
 		TAILQ_FOREACH(next, &lu->waiting, link)
@@ -1363,24 +1367,152 @@ ufs_scsi_enqueue(struct ufs_lu *lu, struct ufs_task *t)
 	pthread_mutex_unlock(&lu->mtx);
 }
 
+/*
+ * Stands for a task in lu->ending, because the controller may use the task for
+ * a new request before ufshci_task_done() returns.
+ */
+struct ufs_ending {
+	TAILQ_ENTRY(ufs_ending)	link;
+	uint64_t		seq;
+	uint8_t			iid;
+	uint8_t			tag;
+};
+
+/* Called with the LU lock held, when t leaves its list to be completed. */
+static void
+ufs_scsi_add_ending(struct ufs_lu *lu, struct ufs_ending *ending,
+    const struct ufs_task *t)
+{
+	const struct ufshci_upiu_header *req = (const void *)t->req;
+
+	ending->seq = t->seq;
+	ending->iid = req->iid;
+	ending->tag = req->task_tag;
+	TAILQ_INSERT_TAIL(&lu->ending, ending, link);
+}
+
+/*
+ * Whether a function is for the command with this number, Initiator ID and
+ * tag, UFS 2.2 section 10.9.8
+ */
+static bool
+ufs_scsi_is_target(const struct ufs_tm *tm, uint64_t seq, uint8_t iid,
+    uint8_t tag)
+{
+
+	if (seq >= tm->seq)
+		return (false);
+	switch (tm->func) {
+	case UFSHCI_TASK_MGMT_FUNCTION_ABORT_TASK:
+	case UFSHCI_TASK_MGMT_FUNCTION_QUERY_TASK:
+		return (iid == tm->iid && tag == tm->tag);
+	case UFSHCI_TASK_MGMT_FUNCTION_ABORT_TASK_SET:
+	case UFSHCI_TASK_MGMT_FUNCTION_QUERY_TASKSET:
+		return (iid == tm->iid);
+	default:
+		return (true);
+	}
+}
+
+static bool
+ufs_scsi_is_target_task(const struct ufs_tm *tm, const struct ufs_task *t)
+{
+	const struct ufshci_upiu_header *req = (const void *)t->req;
+
+	return (ufs_scsi_is_target(tm, t->seq, req->iid, req->task_tag));
+}
+
+static bool
+ufs_scsi_has_target(const struct ufs_task_list *list, const struct ufs_tm *tm)
+{
+	const struct ufs_task *t;
+
+	TAILQ_FOREACH(t, list, link)
+		if (ufs_scsi_is_target_task(tm, t))
+			return (true);
+	return (false);
+}
+
+/* Whether a target of tm is not completed.  None is in waiting. */
+static bool
+ufs_scsi_tm_waits(const struct ufs_lu *lu, const struct ufs_tm *tm)
+{
+	const struct ufs_ending *ending;
+
+	TAILQ_FOREACH(ending, &lu->ending, link)
+		if (ufs_scsi_is_target(tm, ending->seq, ending->iid,
+		    ending->tag))
+			return (true);
+	return (ufs_scsi_has_target(&lu->running, tm) ||
+	    ufs_scsi_has_target(&lu->aborted, tm));
+}
+
+/* The state of an LU after a reset */
+static void
+ufs_scsi_reset_lu_locked(struct ufs_lu *lu)
+{
+
+	lu->ua = true;
+	lu->mode = lu->mode_saved;
+}
+
+/* Answers the functions in lu->tms whose targets are all completed. */
+static void
+ufs_scsi_answer_tms(struct ufs_dev *dev, struct ufs_lu *lu)
+{
+	struct ufs_tm *tm;
+
+	for (;;) {
+		pthread_mutex_lock(&lu->mtx);
+		TAILQ_FOREACH(tm, &lu->tms, link)
+			if (!ufs_scsi_tm_waits(lu, tm))
+				break;
+		if (tm != NULL) {
+			TAILQ_REMOVE(&lu->tms, tm, link);
+			/*
+			 * This comes after the end of all earlier commands.
+			 * Otherwise one of them could take the unit attention
+			 * or change the mode pages again.
+			 */
+			if (tm->func ==
+			    UFSHCI_TASK_MGMT_FUNCTION_LOGICAL_UNIT_RESET)
+				ufs_scsi_reset_lu_locked(lu);
+		}
+		pthread_mutex_unlock(&lu->mtx);
+		if (tm == NULL)
+			return;
+
+		ufs_dev_tm_done(dev, tm,
+		    UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_COMPLETE);
+	}
+}
+
 /* Completes a task.  Afterwards it may belong to a new request. */
 static void
 ufs_scsi_end(struct ufs_dev *dev, struct ufs_task *t)
 {
 	struct ufs_lu *lu = t->lu;
+	struct ufs_ending ending;
 	const bool exclusive = t->attr != UFS_ATTR_SIMPLE;
+	bool tms;
 
 	pthread_mutex_lock(&lu->mtx);
 	TAILQ_REMOVE(&lu->running, t, link);
+	ufs_scsi_add_ending(lu, &ending, t);
 	pthread_mutex_unlock(&lu->mtx);
 
 	ufshci_task_done(dev->sc, t);
 
 	pthread_mutex_lock(&lu->mtx);
+	TAILQ_REMOVE(&lu->ending, &ending, link);
 	lu->nrunning--;
 	if (exclusive)
 		lu->nexclusive--;
+	tms = !TAILQ_EMPTY(&lu->tms);
 	pthread_mutex_unlock(&lu->mtx);
+
+	if (tms)
+		ufs_scsi_answer_tms(dev, lu);
 }
 
 /* Starts all tasks that can start.  Called after every change of the queue. */
@@ -1537,6 +1669,114 @@ ufs_scsi_submit(struct ufs_dev *dev, struct ufs_task *t)
 	ufs_scsi_decode_range(t);
 	ufs_scsi_enqueue(lu, t);
 	ufs_scsi_run(dev, lu);
+}
+
+/* Completes the removed tasks, also those that another thread removed. */
+static void
+ufs_scsi_end_aborted(struct ufs_dev *dev, struct ufs_lu *lu)
+{
+	struct ufs_ending ending;
+	struct ufs_task *t;
+
+	pthread_mutex_lock(&lu->mtx);
+	while ((t = TAILQ_FIRST(&lu->aborted)) != NULL) {
+		TAILQ_REMOVE(&lu->aborted, t, link);
+		ufs_scsi_add_ending(lu, &ending, t);
+		pthread_mutex_unlock(&lu->mtx);
+
+		t->outcome = UFS_OUT_ABORTED;
+		ufshci_task_done(dev->sc, t);
+
+		pthread_mutex_lock(&lu->mtx);
+		TAILQ_REMOVE(&lu->ending, &ending, link);
+	}
+	pthread_mutex_unlock(&lu->mtx);
+}
+
+/*
+ * Removes the waiting commands of a function.  The running ones go on, and the
+ * last command that is completed leads to the answer.
+ */
+static void
+ufs_scsi_cancel(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_tm *tm)
+{
+	struct ufs_task *next, *t;
+
+	pthread_mutex_lock(&lu->mtx);
+	tm->seq = lu->next_seq;
+	TAILQ_FOREACH_SAFE(t, &lu->waiting, link, next) {
+		if (!ufs_scsi_is_target_task(tm, t))
+			continue;
+		TAILQ_REMOVE(&lu->waiting, t, link);
+		TAILQ_INSERT_TAIL(&lu->aborted, t, link);
+	}
+	TAILQ_INSERT_TAIL(&lu->tms, tm, link);
+	pthread_mutex_unlock(&lu->mtx);
+
+	ufs_scsi_end_aborted(dev, lu);
+	ufs_scsi_answer_tms(dev, lu);
+	/* Others may have waited for a removed command. */
+	ufs_scsi_run(dev, lu);
+}
+
+/*
+ * UFS 2.2 sections 10.9.8.5 and 10.9.8.6.  FUNCTION COMPLETE tells the guest
+ * that the command is gone, so it has to wait while the command is completed.
+ */
+static void
+ufs_scsi_query(struct ufs_dev *dev, struct ufs_lu *lu, struct ufs_tm *tm)
+{
+	bool found;
+
+	pthread_mutex_lock(&lu->mtx);
+	tm->seq = lu->next_seq;
+	found = ufs_scsi_has_target(&lu->waiting, tm) ||
+	    ufs_scsi_has_target(&lu->running, tm);
+	if (!found)
+		TAILQ_INSERT_TAIL(&lu->tms, tm, link);
+	pthread_mutex_unlock(&lu->mtx);
+
+	if (found)
+		ufs_dev_tm_done(dev, tm,
+		    UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_SUCCEEDED);
+	else
+		ufs_scsi_answer_tms(dev, lu);
+}
+
+/* UFS 2.2 section 10.7.6 */
+void
+ufs_scsi_task_mgmt(struct ufs_dev *dev, struct ufs_tm *tm)
+{
+	const struct ufshci_task_mgmt_request_upiu *req =
+	    (const void *)tm->req;
+	struct ufs_lu *lu;
+
+	lu = ufs_scsi_find_lu(dev, req->header.lun);
+	if (lu == NULL) {
+		ufs_dev_tm_done(dev, tm,
+		    UFSHCI_TASK_MGMT_SERVICE_RESPONSE_INCORRECT_LUN);
+		return;
+	}
+
+	tm->func = req->header.ext_iid_or_function;
+	tm->iid = req->header.iid;
+	tm->tag = be32toh(req->input_param2) & 0xff;
+	switch (tm->func) {
+	case UFSHCI_TASK_MGMT_FUNCTION_ABORT_TASK:
+	case UFSHCI_TASK_MGMT_FUNCTION_ABORT_TASK_SET:
+	case UFSHCI_TASK_MGMT_FUNCTION_CLEAR_TASK_SET:
+	case UFSHCI_TASK_MGMT_FUNCTION_LOGICAL_UNIT_RESET:
+		ufs_scsi_cancel(dev, lu, tm);
+		break;
+	case UFSHCI_TASK_MGMT_FUNCTION_QUERY_TASK:
+	case UFSHCI_TASK_MGMT_FUNCTION_QUERY_TASKSET:
+		ufs_scsi_query(dev, lu, tm);
+		break;
+	default:
+		ufs_dev_tm_done(dev, tm,
+		    UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_NOT_SUPPORTED);
+		break;
+	}
 }
 
 static bool

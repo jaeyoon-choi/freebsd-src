@@ -20,7 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <pthread_np.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -1983,18 +1983,53 @@ reset_and_enable(void *arg)
 	return (NULL);
 }
 
+struct vcpu {
+	void		*(*func)(void *);
+	void		*arg;
+	sem_t		returned;
+};
+
+static void *
+vcpu_main(void *arg)
+{
+	struct vcpu *vcpu = arg;
+
+	(void)vcpu->func(vcpu->arg);
+	ATF_REQUIRE_EQ(0, sem_post(&vcpu->returned));
+	return (NULL);
+}
+
+/* Waits for another thread.  Even a slow host needs less time than this. */
+static void
+wait_for(sem_t *sem)
+{
+	const struct timespec limit = { .tv_sec = 60 };
+
+	ATF_REQUIRE_EQ_MSG(0, sem_clockwait_np(sem, CLOCK_MONOTONIC, 0, &limit,
+	    NULL), "the other vCPU does not get here");
+}
+
+/* Runs func in another thread, which must not have to wait for this one. */
+static void
+run_on_other_vcpu(void *(*func)(void *), void *arg)
+{
+	struct vcpu vcpu = { .func = func, .arg = arg };
+	pthread_t thread;
+
+	ATF_REQUIRE_EQ(0, sem_init(&vcpu.returned, 0, 0));
+	ATF_REQUIRE_EQ(0, pthread_create(&thread, NULL, vcpu_main, &vcpu));
+	/* The thread sanitizer does not support pthread_timedjoin_np(). */
+	wait_for(&vcpu.returned);
+	ATF_REQUIRE_EQ(0, pthread_join(thread, NULL));
+	sem_destroy(&vcpu.returned);
+}
+
 /* Ends only if the controller lock is free. */
 static void
 reset_on_other_vcpu(void *arg)
 {
-	struct timespec deadline;
-	pthread_t vcpu;
 
-	ATF_REQUIRE_EQ(0, pthread_create(&vcpu, NULL, reset_and_enable, arg));
-	ATF_REQUIRE_EQ(0, clock_gettime(CLOCK_REALTIME, &deadline));
-	deadline.tv_sec += 10;
-	ATF_REQUIRE_EQ_MSG(0, pthread_timedjoin_np(vcpu, NULL, &deadline),
-	    "the reset does not end");
+	run_on_other_vcpu(reset_and_enable, arg);
 }
 
 /* A reset while slot 1 is given to the device layer */
@@ -7155,6 +7190,1308 @@ ATF_TC_BODY(reset_during_read, tc)
 	ATF_CHECK_EQ(0, ended(t, 0));
 }
 
+/*
+ * Task management, UFS 2.2 sections 10.7.6, 10.7.7 and 10.9.8.
+ */
+
+enum {
+	ABORT_TASK	= 0x01,
+	ABORT_TASK_SET	= 0x02,
+	CLEAR_TASK_SET	= 0x04,
+	LUN_RESET	= 0x08,
+	QUERY_TASK	= 0x80,
+	QUERY_TASK_SET	= 0x81,
+};
+static const uint8_t canceling[] = {
+	ABORT_TASK, ABORT_TASK_SET, CLEAR_TASK_SET, LUN_RESET
+};
+
+#define	UTMRCS		(1u << 9)
+#define	UA_RESET	0x62900u
+
+/* Checks that a task management request was accepted and has no answer. */
+static void
+check_tm_waits(struct tctx *t, int slot)
+{
+	static const uint8_t zeros[UFSHCI_UTP_TASK_MGMT_RESP_SIZE];
+
+	ATF_CHECK_EQ(-1, tm_service(t, slot));
+	ATF_CHECK_EQ(1u << slot, t_rd(t, 0x78) & (1u << slot));
+	ATF_CHECK_EQ(0, memcmp(zeros, t_utmrd(t, slot)->response_upiu,
+	    sizeof(zeros)));
+}
+
+/* Checks a whole answer.  Returns the service response in it. */
+static int
+tm_answer(struct tctx *t, int slot)
+{
+	const struct ufshci_utp_task_mgmt_req_desc *utmrd = t_utmrd(t, slot);
+	const struct ufshci_upiu_header *req =
+	    (const void *)utmrd->request_upiu;
+	uint8_t expected[UFSHCI_UTP_TASK_MGMT_RESP_SIZE] = { 0x24 };
+	int service;
+
+	service = tm_service(t, slot);
+	ATF_REQUIRE_MSG(service != -1, "slot %d has no answer", slot);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78) & (1u << slot));
+	expected[2] = req->lun;
+	expected[3] = req->task_tag;
+	expected[4] = req->iid << 4;
+	/* Response, 10.7.7.1: whether the request succeeded */
+	expected[6] = service == 0x04 || service == 0x09;
+	expected[15] = service;
+	ATF_CHECK_EQ_MSG(0, memcmp(expected, utmrd->response_upiu,
+	    sizeof(expected)), "slot %d has a wrong answer", slot);
+	return (service);
+}
+
+/* Sends a request that is answered at once.  Returns its service response. */
+static int
+tm(struct tctx *t, int slot, uint8_t func, uint8_t lun, uint8_t tag)
+{
+
+	t_tm(t, slot, func, lun, tag);
+	return (tm_answer(t, slot));
+}
+
+static void
+ring_tm(struct tctx *t, uint32_t slots)
+{
+
+	t_wr(t, 0x78, slots);
+}
+
+/* LBA 100 runs in slot 0.  LBA 101 waits for it in slot 1. */
+static struct tctx *
+new_busy(const char *opts)
+{
+	struct tctx *t;
+
+	t = new_ready(opts);
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	ring(t, 0x3);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	t_wr(t, 0x20, 0xffffffff);
+	(void)t_irqs(t);
+	(void)blk_count();
+	return (t);
+}
+
+/* The request of block_if that starts at lba */
+static int
+blk_index(uint64_t lba)
+{
+	int i;
+
+	for (i = 0; i < blk_npending(); i++)
+		if (blk_req(i)->br_offset == (off_t)(lba * BLOCK))
+			return (i);
+	atf_tc_fail("block_if has no request at LBA %ju", (uintmax_t)lba);
+}
+
+/* Reads the pending unit attention of any LU.  This clears it. */
+static uint32_t
+take_ua(struct tctx *t, uint8_t lun)
+{
+
+	return (sense_code(scsi_in(t, lun, CDB(0x03, 0, 0, 0, 18), 18)));
+}
+
+/* UFSHCI 5.5.1 to 5.5.3 and 5.5.5 */
+ATF_TC_WITHOUT_HEAD(tm_registers);
+ATF_TC_BODY(tm_registers, tc)
+{
+	struct ufshci_utp_task_mgmt_req_desc *utmrd;
+	struct tctx *t;
+
+	t = new_running("/a.img");
+	t_wr(t, 0x70, 0xffffffff);
+	ATF_CHECK_EQ(0xfffffc00, t_rd(t, 0x70));	/* 1 KB aligned */
+	t_wr(t, 0x74, 0x12345678);
+	ATF_CHECK_EQ(0x12345678, t_rd(t, 0x74));
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x70));
+	ATF_CHECK_EQ(0, t_rd(t, 0x74));
+
+	/* A request that comes while the list is stopped is lost. */
+	t_up(t);
+	t_wr(t, 0x80, 0);
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	t_wr(t, 0x80, 1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+
+	/* It needs the other list neither for that nor to run. */
+	t_wr(t, 0x60, 0);
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	t_wr(t, 0x60, 1);
+
+	/* The list above 4 GiB */
+	t_wr(t, 0x34, 0);
+	t->base = T_HIGH;
+	t_up(t);
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+
+	/* There are 8 slots, and the other bits are reserved. */
+	ATF_CHECK_EQ(0x00, tm(t, 7, ABORT_TASK, 0, 0));
+	t = new_busy("/a.img");
+	t_tm_put(t, 7, ABORT_TASK, 0, 0);
+	utmrd = t_utmrd(t, 7);
+	utmrd[1] = utmrd[0];
+	ring_tm(t, 0xffffff80);
+	ATF_CHECK_EQ(0x80, t_rd(t, 0x78));
+	ATF_CHECK_EQ(UFSHCI_UTMR_OCS_INVALID, utmrd[1].overall_command_status);
+	ring_tm(t, 0);
+	ATF_CHECK_EQ(0x80, t_rd(t, 0x78));
+
+	/* A bit that is set starts nothing, whatever the guest wrote there. */
+	t_utmrd(t, 7)->request_upiu[5] = QUERY_TASK;
+	ring_tm(t, 0x80);
+	check_tm_waits(t, 7);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 7));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	/* The transfer list has no trace of it. */
+	ATF_CHECK_EQ(1, t_rd(t, 0x64));
+}
+
+ATF_TC_WITHOUT_HEAD(abort_queued);
+ATF_TC_BODY(abort_queued, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 0, ABORT_TASK, 0, 1);
+	ATF_CHECK_EQ(0x00, tm_service(t, 0));		/* FUNCTION COMPLETE */
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));			/* UTMRLDBR */
+	ATF_CHECK_EQ(0x3, t_rd(t, 0x58));		/* slot 1 stays set */
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	check_unanswered(t, 0);
+	check_unanswered(t, 1);
+	/* The slot is not free until the guest clears it. */
+	t_ring(t, 1u << 1);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, blk_npending());
+	ATF_CHECK_EQ(0, blk_count());
+	check_unanswered(t, 1);
+	ATF_CHECK_EQ(0, t_resp(t, 1)[0]);
+	/* The queue is empty. */
+	ATF_CHECK_EQ(0, write_attr(t, 0x0c, 4));
+}
+
+ATF_TC_WITHOUT_HEAD(abort_running);
+ATF_TC_BODY(abort_running, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	ATF_CHECK_EQ(1, t_rd(t, 0x78));			/* no answer yet */
+	check_tm_waits(t, 0);
+	check_unanswered(t, 0);
+	ATF_CHECK_EQ(1, blk_npending());
+	ATF_CHECK_EQ(0, t_irqs(t));
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, t_utrd(t, 0)->overall_command_status);
+	ATF_CHECK_EQ(0, ended(t, 0));			/* a normal response */
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));			/* then the answer */
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(2, t_irqs(t));
+	/* Slot 1 was not a target. */
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+
+	/* An error is a normal response too. */
+	ring(t, 1);
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	blk_done(0, EIO, 0);
+	ATF_CHECK_EQ(0x31100, ended(t, 0));
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+}
+
+/* 10.9.8.1: a command that is not in the task set counts as aborted. */
+ATF_TC_WITHOUT_HEAD(abort_unknown);
+ATF_TC_BODY(abort_unknown, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img,lun.3.path=/b.img");
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 7));
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 3, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0xd0, 0));
+	ATF_CHECK_EQ(1, blk_npending());
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 1));
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	ATF_CHECK_EQ(0, t_rd(t, 0x58));
+}
+
+/* 10.9.8.5 and 10.9.8.6 */
+ATF_TC_WITHOUT_HEAD(query_task);
+ATF_TC_BODY(query_task, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img,lun.3.path=/b.img");
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK, 0, 0));	/* it runs */
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK, 0, 1));	/* it waits */
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK, 0, 7));
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK, 3, 0));
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK_SET, 0, 7));
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK_SET, 3, 0));
+
+	/* An aborted command is gone at once if it waits, else when it ends. */
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK, 0, 1));
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	ATF_CHECK_EQ(0x08, tm(t, 1, QUERY_TASK, 0, 0));
+	ATF_CHECK_EQ(0x08, tm(t, 1, QUERY_TASK_SET, 0, 0));
+	/* A query changes nothing. */
+	check_tm_waits(t, 0);
+	check_unanswered(t, 0);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK, 0, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK_SET, 0, 0));
+}
+
+/*
+ * Runs a function that cancels all commands of LU 0.  Slots 0 and 2 run there,
+ * slots 1 and 4 wait.  Slot 6 runs on LU 3, and slot 7 waits.
+ */
+static struct tctx *
+cancel_all(uint8_t func)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img,lun.3.path=/b.img");
+	ATF_REQUIRE_EQ(0, set_mode(t, 0, 0));
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	put_read(t, 2, 300, 1);
+	put_read(t, 4, 400, 1);
+	set_attr(t, 4, ORDERED);
+	put10(t, 6, 3, 0x28, 100, 1);
+	put10(t, 7, 3, 0x28, 101, 1);
+	ring(t, 0xd7);
+	ATF_REQUIRE_EQ(3, blk_npending());
+	(void)blk_count();
+
+	/* The tag means nothing here. */
+	t_tm(t, 3, func, 0, 0x55);
+	check_tm_waits(t, 3);
+	blk_done(1, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 2));
+	check_tm_waits(t, 3);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0x00, tm_answer(t, 3));
+	check_unanswered(t, 1);
+	check_unanswered(t, 4);
+	ATF_CHECK_EQ(0xd2, t_rd(t, 0x58));
+
+	/* LU 3 goes on, and nothing else was started. */
+	ATF_CHECK_EQ(0, blk_count());
+	ATF_CHECK_EQ(3, blk_lun(0));
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	(void)scsi_response(t, 6, 3);
+	(void)scsi_response(t, 7, 3);
+	ATF_CHECK_EQ(0, test_unit_ready(t, 3));
+	ATF_CHECK_EQ(0x12, t_rd(t, 0x58));
+	return (t);
+}
+
+/* 10.9.8.2: mode parameters do not change. */
+ATF_TC_WITHOUT_HEAD(abort_task_set);
+ATF_TC_BODY(abort_task_set, tc)
+{
+	struct tctx *t;
+
+	t = cancel_all(ABORT_TASK_SET);
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0, mode_sense(t, 0)[MODE_CACHE + 2] & WCE);
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK_SET, 0, 0));
+}
+
+/* 10.9.8.3 */
+ATF_TC_WITHOUT_HEAD(clear_task_set);
+ATF_TC_BODY(clear_task_set, tc)
+{
+	struct tctx *t;
+
+	t = cancel_all(CLEAR_TASK_SET);
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0, mode_sense(t, 0)[MODE_CACHE + 2] & WCE);
+	ATF_CHECK_EQ(0x00, tm(t, 0, CLEAR_TASK_SET, 0, 0));
+}
+
+/* 10.9.8.4, and table 7-3 for what does not change */
+ATF_TC_WITHOUT_HEAD(lun_reset);
+ATF_TC_BODY(lun_reset, tc)
+{
+	uint8_t list[MODE_LEN];
+	struct tctx *t;
+
+	t = cancel_all(LUN_RESET);
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	/* The current mode parameters are the saved ones again. */
+	ATF_CHECK_EQ(WCE, mode_sense(t, 0)[MODE_CACHE + 2] & WCE);
+
+	/* Saved values stay, and so do attributes and flags. */
+	memcpy(list, mode_sense(t, 0), sizeof(list));
+	list[MODE_CACHE + 2] = 0;
+	ATF_CHECK_EQ(0, scsi_out(t, 0, CDB(0x55, 0x11, 0, 0, 0, 0, 0, 0,
+	    MODE_LEN), list, MODE_LEN));
+	ATF_CHECK_EQ(0, set_mode(t, WCE, 0));
+	ATF_CHECK_EQ(0, write_attr(t, 0x0c, 4));
+	ATF_CHECK_EQ(0, write_flag(t, UFSHCI_QUERY_OPCODE_CLEAR_FLAG, 0x04));
+	ATF_CHECK_EQ(0x00, tm(t, 0, LUN_RESET, 0, 0));
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0, mode_sense(t, 0)[MODE_CACHE + 2] & WCE);
+	ATF_CHECK_EQ(0, mode_sense(t, 0xc0)[MODE_CACHE + 2] & WCE);
+	ATF_CHECK_EQ(4, read_attr(t, 0x0c));
+	ATF_CHECK_EQ(0, read_flag(t, 0x04));
+
+	/* The two resets of an LU leave one unit attention. */
+	ATF_CHECK_EQ(0x00, tm(t, 0, LUN_RESET, 0, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 0, LUN_RESET, 0, 0));
+	ATF_CHECK_EQ(UA_RESET, take_ua(t, 0));
+	ATF_CHECK_EQ(0, take_ua(t, 0));
+	ATF_CHECK_EQ(0, take_ua(t, 3));
+	ATF_CHECK_EQ(0, take_ua(t, 0xd0));
+}
+
+/* The unit attention is there after the answer, whatever ran before it. */
+ATF_TC_WITHOUT_HEAD(lun_reset_late_command);
+ATF_TC_BODY(lun_reset_late_command, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 0, LUN_RESET, 0, 0);
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0, set_mode(t, WCE, SWP));
+	/* This one waits longer than the reset. */
+	put_test_unit_ready(t, 4);
+	set_attr(t, 4, ORDERED);
+	ring(t, 1u << 4);
+	check_unanswered(t, 4);
+	check_tm_waits(t, 0);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(UA_RESET, ended(t, 4));
+	ATF_CHECK_EQ(0, test_unit_ready(t, 0));
+	ATF_CHECK_EQ(0, mode_sense(t, 0)[MODE_CONTROL + 4] & SWP);
+}
+
+/* 10.9.8.4 is for all LUs.  Table 7-2: the power mode does not change. */
+ATF_TC_WITHOUT_HEAD(lun_reset_wlun);
+ATF_TC_BODY(lun_reset_wlun, tc)
+{
+	static const uint8_t luns[] = { 0, 3, 0x81, 0xb0, 0xc4, 0xd0 };
+	struct tctx *t;
+	uint32_t mode;
+	size_t i, j;
+
+	t = new_busy("/a.img,lun.3.path=/b.img");
+	mode = read_attr(t, 0x02);
+	for (i = 2; i < nitems(luns); i++) {
+		ATF_CHECK_EQ(0x00, tm(t, 0, LUN_RESET, luns[i], 0));
+		for (j = 0; j < nitems(luns); j++)
+			ATF_CHECK_EQ_MSG(i == j ? UA_RESET : 0,
+			    take_ua(t, luns[j]), "reset of %#x, LUN %#x",
+			    luns[i], luns[j]);
+	}
+	ATF_CHECK_EQ(mode, read_attr(t, 0x02));
+	/* The commands of LU 0 go on. */
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	ATF_CHECK_EQ(0, ended(t, 1));
+}
+
+/* Tables 10-23 and 10-27 */
+ATF_TC_WITHOUT_HEAD(tm_errors);
+ATF_TC_BODY(tm_errors, tc)
+{
+	static const uint8_t luns[] = {
+		5, 7, 8, 0x7f, 0x80, 0x83, 0xd1, 0xff
+	};
+	static const uint8_t funcs[] = {
+		0x55, 0x00, 0x03, 0x06, 0x09, 0x10, 0x20, 0x40, 0x82, 0xff
+	};
+	struct ufshci_task_mgmt_request_upiu *upiu;
+	struct tctx *t;
+	size_t i, j;
+
+	t = new_busy("/a.img");
+	ATF_CHECK_EQ(0x09, tm(t, 0, ABORT_TASK, 5, 0));
+	ATF_CHECK_EQ(0x04, tm(t, 0, 0x55, 0, 0));
+	for (i = 0; i < nitems(luns); i++) {
+		for (j = 0; j < nitems(canceling); j++)
+			ATF_CHECK_EQ(0x09, tm(t, 0, canceling[j], luns[i],
+			    0));
+		ATF_CHECK_EQ(0x09, tm(t, 0, QUERY_TASK, luns[i], 0));
+		ATF_CHECK_EQ(0x09, tm(t, 0, QUERY_TASK_SET, luns[i], 0));
+	}
+	for (i = 0; i < nitems(funcs); i++)
+		ATF_CHECK_EQ(0x04, tm(t, 0, funcs[i], 0, 1));
+	/* The LU is found before the function is looked at. */
+	ATF_CHECK_EQ(0x09, tm(t, 0, 0x55, 5, 0));
+	/* None of them did anything. */
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK, 0, 0));
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK, 0, 1));
+
+	/* The LUN of the header counts, and reserved bytes do not. */
+	t_tm_put(t, 0, ABORT_TASK, 0, 1);
+	upiu = (void *)t_utmrd(t, 0)->request_upiu;
+	upiu->input_param1 = htobe32(5);
+	upiu->input_param2 = htobe32(0xffffff01);
+	upiu->input_param3 = htobe32(0xfffffff0);
+	upiu->header.task_tag = 0xa5;
+	ring_tm(t, 1);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK, 0, 1));
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+/* 10.7.10 */
+ATF_TC_WITHOUT_HEAD(tm_reject);
+ATF_TC_BODY(tm_reject, tc)
+{
+	/* The last two have the DD and the HD bit. */
+	static const uint8_t types[] = { 0x00, 0x01, 0x16, 0x24, 0x44, 0x84 };
+	static const uint8_t reject[UFSHCI_UTP_TASK_MGMT_RESP_SIZE] = {
+		0x3f, 0, 0, 3, 0x20, 0, 0x01, 0, 0, 0, 0, 0, 0x01
+	};
+	struct ufshci_utp_task_mgmt_req_desc *utmrd;
+	struct ufshci_upiu_header *header;
+	struct tctx *t;
+	size_t i;
+
+	t = new_busy("/a.img");
+	for (i = 0; i < nitems(types); i++) {
+		t_tm_put(t, 3, ABORT_TASK, 0, 1);
+		utmrd = t_utmrd(t, 3);
+		header = (void *)utmrd->request_upiu;
+		header->trans_type = types[i];
+		header->iid = 2;
+		ring_tm(t, 1u << 3);
+		ATF_CHECK_EQ(0, utmrd->overall_command_status);
+		ATF_CHECK_EQ(0, t_rd(t, 0x78));
+		ATF_CHECK_EQ_MSG(0, memcmp(reject, utmrd->response_upiu,
+		    sizeof(reject)), "type %#x", types[i]);
+	}
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK, 0, 1));
+}
+
+/* UFSHCI 5.3.1: only the I bit of the UTMRD counts. */
+ATF_TC_WITHOUT_HEAD(tm_interrupt);
+ATF_TC_BODY(tm_interrupt, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 7));
+	ATF_CHECK_EQ(UTMRCS, t_rd(t, 0x20));
+	ATF_CHECK_EQ(1, t_irqs(t));
+	/* An error is sent the same way, also when the bit is still set. */
+	ATF_CHECK_EQ(0x09, tm(t, 0, ABORT_TASK, 5, 0));
+	ATF_CHECK_EQ(1, t_irqs(t));
+	t_wr(t, 0x20, UTMRCS);
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+
+	t_tm_put(t, 0, ABORT_TASK, 5, 7);
+	t_utmrd(t, 0)->interrupt = 0;
+	ring_tm(t, 1);
+	ATF_CHECK_EQ(0x09, tm_answer(t, 0));
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0, t_irqs(t));
+
+	/* Without UTMRCE, only the response of the command interrupts. */
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x20));
+	t_wr(t, 0x24, t_rd(t, 0x24) & ~UTMRCS);
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(1 | UTMRCS, t_rd(t, 0x20));
+	ATF_CHECK_EQ(1, t_irqs(t));
+}
+
+/* The UTMRD is read once, UFSHCI 6.3.1. */
+ATF_TC_WITHOUT_HEAD(tm_request_copy);
+ATF_TC_BODY(tm_request_copy, tc)
+{
+	struct ufshci_utp_task_mgmt_req_desc *utmrd;
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 2, LUN_RESET, 0, 0);
+	utmrd = t_utmrd(t, 2);
+	utmrd->interrupt = 0;
+	memset(utmrd->request_upiu, 0x55, sizeof(utmrd->request_upiu));
+	t_wr(t, 0x70, 0x40000000);			/* UTMRLBA */
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0x00, tm_service(t, 2));
+	ATF_CHECK_EQ(0, utmrd->response_upiu[2]);
+	ATF_CHECK_EQ(2, utmrd->response_upiu[3]);
+	ATF_CHECK_EQ(0, utmrd->response_upiu[4]);
+	ATF_CHECK_EQ(1 | UTMRCS, t_rd(t, 0x20));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+}
+
+/* UFSHCI 5.5.3 and 7.5.1 */
+ATF_TC_WITHOUT_HEAD(tm_order);
+ATF_TC_BODY(tm_order, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm_put(t, 0, QUERY_TASK, 0, 1);
+	t_tm_put(t, 3, ABORT_TASK, 0, 1);
+	t_tm_put(t, 7, QUERY_TASK, 0, 1);
+	ring_tm(t, 0x89);
+	ATF_CHECK_EQ(0x08, tm_answer(t, 0));
+	ATF_CHECK_EQ(0x00, tm_answer(t, 3));
+	ATF_CHECK_EQ(0x00, tm_answer(t, 7));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+}
+
+static void
+set_tag(struct tctx *t, int slot, uint8_t tag)
+{
+	struct ufshci_upiu_header *req;
+
+	req = t_mem(t, (uint64_t)t_utrd(t, slot)->
+	    utp_command_descriptor_base_address);
+	req->task_tag = tag;
+}
+
+/* A command is known by its LU and its tag, not by its slot. */
+ATF_TC_WITHOUT_HEAD(tm_targets);
+ATF_TC_BODY(tm_targets, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img,lun.3.path=/b.img");
+	put_read(t, 0, 100, 1);
+	set_tag(t, 0, 0x90);
+	put_read(t, 1, 200, 1);
+	set_tag(t, 1, 0x90);			/* the same tag again */
+	put10(t, 4, 3, 0x28, 400, 1);
+	set_tag(t, 4, 0x90);
+	put_read(t, 8, 500, 1);
+	set_attr(t, 8, ORDERED);
+	set_tag(t, 8, 0);			/* the number of slot 0 */
+	put_read(t, 9, 600, 1);
+	set_tag(t, 9, 0x90);
+	ring(t, 0x313);
+	ATF_REQUIRE_EQ(3, blk_npending());
+
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK, 0, 0));
+	ATF_CHECK_EQ(0x08, tm(t, 0, QUERY_TASK, 3, 0x90));
+
+	/* The targets are slots 0, 1 and 9. */
+	t_tm(t, 0, ABORT_TASK, 0, 0x90);
+	check_tm_waits(t, 0);
+	blk_done(blk_index(100), 0, 0);
+	check_completed(t, 0, 0);
+	check_tm_waits(t, 0);
+	blk_done(blk_index(200), 0, 0);
+	check_completed(t, 1, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	check_unanswered(t, 9);
+	ATF_CHECK_EQ(0x00, tm(t, 0, QUERY_TASK, 0, 0x90));
+
+	/* Slot 8 has the number of another slot as its tag. */
+	ATF_REQUIRE_EQ(2, blk_npending());
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	check_tm_waits(t, 0);
+	blk_done(blk_index(500), 0, 0);
+	check_completed(t, 8, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+
+	/* LU 3 has its command still. */
+	do_blk(BLK_READ, 400, 1);
+	check_completed(t, 4, 0);
+	ATF_CHECK_EQ(0x200, t_rd(t, 0x58));
+}
+
+static void
+set_iid(struct tctx *t, int slot, uint8_t iid)
+{
+	struct ufshci_upiu_header *req;
+
+	req = t_mem(t, (uint64_t)t_utrd(t, slot)->
+	    utp_command_descriptor_base_address);
+	req->iid = iid;
+}
+
+/* Sends a request of the initiator iid. */
+static void
+t_tm_iid(struct tctx *t, int slot, uint8_t func, uint8_t iid, uint8_t tag)
+{
+	struct ufshci_task_mgmt_request_upiu *upiu;
+
+	t_tm_put(t, slot, func, 0, tag);
+	upiu = (void *)t_utmrd(t, slot)->request_upiu;
+	upiu->header.iid = iid;
+	upiu->input_param3 = htobe32(iid);
+	ring_tm(t, 1u << slot);
+}
+
+static int
+tm_iid(struct tctx *t, int slot, uint8_t func, uint8_t iid, uint8_t tag)
+{
+
+	t_tm_iid(t, slot, func, iid, tag);
+	return (tm_answer(t, slot));
+}
+
+/*
+ * Slots 0 and 1 belong to initiator 0, slots 2, 3 and 4 to initiator 5.  Slots
+ * 0 and 2 run.  Slots 1 and 3 have the same tag.
+ */
+static struct tctx *
+new_initiators(void)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 101, 1);
+	put_read(t, 2, 300, 1);
+	put_read(t, 3, 301, 1);
+	set_tag(t, 3, 1);
+	put_read(t, 4, 301, 1);
+	set_iid(t, 2, 5);
+	set_iid(t, 3, 5);
+	set_iid(t, 4, 5);
+	ring(t, 0x1f);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	return (t);
+}
+
+/* 10.9.8: which commands belong to an Initiator ID */
+ATF_TC_WITHOUT_HEAD(tm_initiators);
+ATF_TC_BODY(tm_initiators, tc)
+{
+	static const uint8_t all[] = { CLEAR_TASK_SET, LUN_RESET };
+	struct tctx *t;
+	size_t i;
+
+	t = new_initiators();
+	ATF_CHECK_EQ(0x08, tm_iid(t, 0, QUERY_TASK, 0, 0));
+	ATF_CHECK_EQ(0x00, tm_iid(t, 0, QUERY_TASK, 5, 0));
+	ATF_CHECK_EQ(0x08, tm_iid(t, 0, QUERY_TASK, 5, 2));
+	ATF_CHECK_EQ(0x00, tm_iid(t, 0, QUERY_TASK, 0, 2));
+	ATF_CHECK_EQ(0x08, tm_iid(t, 0, QUERY_TASK_SET, 0, 0));
+	ATF_CHECK_EQ(0x08, tm_iid(t, 0, QUERY_TASK_SET, 5, 0));
+	ATF_CHECK_EQ(0x00, tm_iid(t, 0, QUERY_TASK_SET, 1, 0));
+
+	/* ABORT TASK does not wait for the command of another initiator. */
+	ATF_CHECK_EQ(0x00, tm_iid(t, 0, ABORT_TASK, 5, 0));
+	ATF_CHECK_EQ(0x00, tm_iid(t, 0, ABORT_TASK, 5, 1));
+	ATF_CHECK_EQ(0x00, tm_iid(t, 0, QUERY_TASK, 5, 1));
+	ATF_CHECK_EQ(0x08, tm_iid(t, 0, QUERY_TASK, 0, 1));
+
+	/* ABORT TASK SET */
+	ATF_CHECK_EQ(0x00, tm_iid(t, 0, ABORT_TASK_SET, 1, 0));
+	ATF_CHECK_EQ(0x08, tm_iid(t, 0, QUERY_TASK, 5, 4));
+	t_tm_iid(t, 0, ABORT_TASK_SET, 5, 0);
+	check_tm_waits(t, 0);
+	ATF_CHECK_EQ(0x00, tm_iid(t, 1, QUERY_TASK, 5, 4));
+	ATF_CHECK_EQ(0x08, tm_iid(t, 1, QUERY_TASK, 0, 1));
+	blk_done(blk_index(300), 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 2));
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	/* The commands of initiator 0 go on. */
+	do_blk(BLK_READ, 100, 1);
+	do_blk(BLK_READ, 101, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_completed(t, 1, 0);
+	check_unanswered(t, 3);
+	check_unanswered(t, 4);
+	ATF_CHECK_EQ(0, blk_npending());
+
+	/* These two are for the commands of all initiators. */
+	for (i = 0; i < nitems(all); i++) {
+		t = new_initiators();
+		t_tm_iid(t, 0, all[i], 1, 0);
+		check_tm_waits(t, 0);
+		blk_done(blk_index(300), 0, 0);
+		check_tm_waits(t, 0);
+		blk_done(blk_index(100), 0, 0);
+		ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+		ATF_CHECK_EQ(0, ended(t, 0));
+		ATF_CHECK_EQ(0, ended(t, 2));
+		ATF_CHECK_EQ(0x1a, t_rd(t, 0x58));
+		ATF_CHECK_EQ(0, blk_npending());
+	}
+}
+
+/* All slots wait for the same command. */
+ATF_TC_WITHOUT_HEAD(abort_twice);
+ATF_TC_BODY(abort_twice, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = new_busy("/a.img");
+	for (i = 0; i < 8; i++)
+		t_tm(t, i, canceling[i % nitems(canceling)], 0, 0);
+	for (i = 0; i < 8; i++)
+		check_tm_waits(t, i);
+	ATF_CHECK_EQ(0, t_irqs(t));
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	for (i = 0; i < 8; i++)
+		ATF_CHECK_EQ(0x00, tm_answer(t, i));
+	ATF_CHECK_EQ(1 + 8, t_irqs(t));
+	check_unanswered(t, 1);
+
+	/* All slots can be used again. */
+	for (i = 0; i < 8; i++)
+		ATF_CHECK_EQ(0x00, tm(t, i, ABORT_TASK, 0, 0));
+	ATF_CHECK_EQ(UA_RESET, test_unit_ready(t, 0));
+}
+
+/* A command that comes after the request is not its target. */
+ATF_TC_WITHOUT_HEAD(abort_later_commands);
+ATF_TC_BODY(abort_later_commands, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	t = new_busy("/a.img");
+	put_read(t, 2, 500, 1);
+	set_tag(t, 2, 0);
+	put_read(t, 3, 600, 1);
+	set_tag(t, 3, 0);
+	for (i = 0; i < nitems(canceling); i++) {
+		/* Slot 0 runs, slot 2 comes while the request waits. */
+		if (i != 0)
+			ring(t, 1);
+		t_tm(t, 0, canceling[i], 0, 0);
+		ring(t, 1u << 2);
+		ATF_REQUIRE_EQ(2, blk_npending());
+		check_tm_waits(t, 0);
+		blk_done(blk_index(100), 0, 0);
+		ATF_CHECK_EQ(0, ended(t, 0));
+		ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+		check_unanswered(t, 2);
+		(void)test_unit_ready(t, 0);
+
+		/* Slot 2 is a target of the next one, slot 3 is not. */
+		t_tm(t, 0, canceling[i], 0, 0);
+		ring(t, 1u << 3);
+		check_tm_waits(t, 0);
+		blk_done(blk_index(500), 0, 0);
+		check_completed(t, 2, 0);
+		ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+		check_unanswered(t, 3);
+		blk_done(blk_index(600), 0, 0);
+		check_completed(t, 3, 0);
+		if (i == 0) {
+			do_blk(BLK_READ, 101, 1);
+			ATF_CHECK_EQ(0, ended(t, 1));
+		}
+		ATF_REQUIRE_EQ(0, blk_npending());
+	}
+}
+
+/* The same for an UNMAP, which has several requests too */
+ATF_TC_WITHOUT_HEAD(abort_unmap);
+ATF_TC_BODY(abort_unmap, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	t = new_unmap();
+	for (i = 0; i < nitems(canceling); i++) {
+		put_unmap(t, 0, 0, 20000);
+		ring(t, 1);
+		do_blk(BLK_DELETE, 0, 8192);
+		t_tm(t, 0, canceling[i], 0, 0);
+		do_blk(BLK_DELETE, 8192, 8192);
+		check_unanswered(t, 0);
+		check_tm_waits(t, 0);
+		do_blk(BLK_DELETE, 16384, 3616);
+		ATF_CHECK_EQ(0, ended(t, 0));
+		check_residual_of(t, 0, 0, 0);
+		ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+		ATF_CHECK_EQ(0, blk_npending());
+	}
+}
+
+/* A command with several requests to block_if runs to its end. */
+ATF_TC_WITHOUT_HEAD(abort_split);
+ATF_TC_BODY(abort_split, tc)
+{
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(canceling); i++) {
+		t_cdb(t, 0, 0, CDB10(0x2a, FUA, 1000, 300), T_OUT, T_DATA,
+		    300 * BLOCK);
+		t_prdt(t, 0, 300, T_DATA, BLOCK, BLOCK);
+		ring(t, 1);
+		check_blk(0, BLK_WRITE, 1000, 128);
+		t_tm(t, 0, canceling[i], 0, 0);
+		do_blk(BLK_WRITE, 1000, 128);
+		check_tm_waits(t, 0);
+		do_blk(BLK_WRITE, 1128, 128);
+		do_blk(BLK_WRITE, 1256, 44);
+		check_unanswered(t, 0);
+		check_tm_waits(t, 0);
+		do_flush();
+		ATF_CHECK_EQ(0, ended(t, 0));
+		check_residual_of(t, 0, 0, 0);
+		ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+		ATF_CHECK_EQ(0, blk_npending());
+	}
+}
+
+/* Commands can start that waited for the one that is removed. */
+ATF_TC_WITHOUT_HEAD(abort_starts_others);
+ATF_TC_BODY(abort_starts_others, tc)
+{
+	struct tctx *t;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	put_read(t, 1, 200, 1);
+	set_attr(t, 1, ORDERED);
+	put_read(t, 2, 300, 1);
+	put_test_unit_ready(t, 3);
+	ring(t, 0x0f);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 1));
+	ATF_REQUIRE_EQ(2, blk_npending());
+	check_blk(1, BLK_READ, 300, 1);
+	ATF_CHECK_EQ(0, ended(t, 3));
+
+	/* A Head of Queue command that is held stops all Simple ones. */
+	put_read(t, 4, 101, 1);
+	set_attr(t, 4, HEAD);
+	put_read(t, 6, 400, 1);
+	ring(t, 0x50);
+	ATF_REQUIRE_EQ(2, blk_npending());
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 4));
+	ATF_REQUIRE_EQ(3, blk_npending());
+	check_blk(2, BLK_READ, 400, 1);
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	/* The removed ones do not count: an Ordered command can start. */
+	put_read(t, 7, 700, 1);
+	set_attr(t, 7, ORDERED);
+	ring(t, 1u << 7);
+	do_blk(BLK_READ, 700, 1);
+	ATF_CHECK_EQ(0, ended(t, 7));
+	ATF_CHECK_EQ(0x12, t_rd(t, 0x58));
+}
+
+/* What the other vCPU sends, one after another from slot 1 on */
+struct vcpu_tms {
+	struct tctx	*t;
+	uint8_t		func[2];
+	uint8_t		tag[2];
+	int		n;
+};
+
+static void *
+send_tms(void *arg)
+{
+	struct vcpu_tms *tms = arg;
+	int i;
+
+	for (i = 0; i < tms->n; i++)
+		t_tm(tms->t, 1 + i, tms->func[i], 0, tms->tag[i]);
+	return (NULL);
+}
+
+static void
+abort_while_writing(void *arg)
+{
+	struct vcpu_tms *tms = arg;
+
+	/* The response of slot 0 is not written yet. */
+	run_on_other_vcpu(send_tms, tms);
+	check_unanswered(tms->t, 0);
+	check_tm_waits(tms->t, 1);
+	/* The command is not gone before the guest has its response. */
+	check_tm_waits(tms->t, 2);
+}
+
+static void
+abort_while_returning(void *arg)
+{
+	struct vcpu_tms *tms = arg;
+	struct tctx *t = tms->t;
+
+	/*
+	 * The guest can see the response of slot 0 and use the slot again, for
+	 * a command with the same tag.
+	 */
+	ATF_CHECK_EQ(0, ended(t, 0));
+	run_on_other_vcpu(send_tms, tms);
+	put_read(t, 0, 700, 1);
+	ring(t, 1);
+	check_unanswered(t, 0);
+	check_tm_waits(t, 1);
+	check_tm_waits(t, 2);
+	/* A query that comes now is for the new command. */
+	ATF_CHECK_EQ(0x08, tm(t, 3, QUERY_TASK, 0, 0));
+	ATF_CHECK_EQ(0x08, tm(t, 3, QUERY_TASK_SET, 0, 0));
+}
+
+/* Requests that come between the end of their target and the response */
+ATF_TC_WITHOUT_HEAD(abort_while_ending);
+ATF_TC_BODY(abort_while_ending, tc)
+{
+	struct vcpu_tms tms;
+	struct tctx *t;
+	size_t i;
+
+	t = new_ready("/a.img");
+	for (i = 0; i < nitems(canceling); i++) {
+		tms = (struct vcpu_tms){ .t = t, .n = 2,
+		    .func = { canceling[i], i % 2 == 0 ? QUERY_TASK :
+		    QUERY_TASK_SET } };
+		put_read(t, 0, 100, 1);
+		ring(t, 1);
+		t_on_map(abort_while_writing, &tms);
+		do_blk(BLK_READ, 100, 1);
+		ATF_CHECK_EQ(0, ended(t, 0));
+		ATF_CHECK_EQ(0x00, tm_answer(t, 1));
+		ATF_CHECK_EQ(0x00, tm_answer(t, 2));
+		(void)test_unit_ready(t, 0);
+
+		ring(t, 1);
+		t_on_done(abort_while_returning, &tms);
+		blk_done(0, 0, 0);
+		ATF_CHECK_EQ(0x00, tm_answer(t, 1));
+		ATF_CHECK_EQ(0x00, tm_answer(t, 2));
+		/* The new command in slot 0 is not aborted. */
+		check_unanswered(t, 0);
+		do_blk(BLK_READ, 700, 1);
+		ATF_CHECK_EQ(0, ended(t, 0));
+		(void)test_unit_ready(t, 0);
+	}
+}
+
+static void *
+send_initiator_tms(void *arg)
+{
+	struct tctx *t = arg;
+
+	/* For the command that is ending, then for another initiator */
+	t_tm_iid(t, 1, ABORT_TASK, 5, 0);
+	t_tm_iid(t, 2, ABORT_TASK_SET, 5, 0);
+	t_tm_iid(t, 3, QUERY_TASK, 5, 0);
+	t_tm_iid(t, 4, ABORT_TASK, 0, 0);
+	t_tm_iid(t, 5, ABORT_TASK_SET, 0, 0);
+	t_tm_iid(t, 6, QUERY_TASK, 0, 0);
+	return (NULL);
+}
+
+static void
+abort_initiators(void *arg)
+{
+	struct tctx *t = arg;
+	int slot;
+
+	run_on_other_vcpu(send_initiator_tms, t);
+	for (slot = 1; slot < 4; slot++)
+		check_tm_waits(t, slot);
+	for (; slot < 7; slot++)
+		ATF_CHECK_EQ(0x00, tm_answer(t, slot));
+}
+
+/* As abort_while_ending, for a command that has an Initiator ID */
+ATF_TC_WITHOUT_HEAD(tm_initiators_ending);
+ATF_TC_BODY(tm_initiators_ending, tc)
+{
+	struct tctx *t;
+	int slot;
+
+	t = new_ready("/a.img");
+	put_read(t, 0, 100, 1);
+	set_iid(t, 0, 5);
+	ring(t, 1);
+	t_on_map(abort_initiators, t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	for (slot = 1; slot < 4; slot++)
+		ATF_CHECK_EQ(0x00, tm_answer(t, slot));
+
+	ring(t, 1);
+	t_on_done(abort_initiators, t);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	for (slot = 1; slot < 4; slot++)
+		ATF_CHECK_EQ(0x00, tm_answer(t, slot));
+}
+
+static void
+abort_while_removing(void *arg)
+{
+	struct vcpu_tms *tms = arg;
+
+	/* Slot 1 is being removed.  Any thread may remove slot 4 next. */
+	run_on_other_vcpu(send_tms, tms);
+	check_tm_waits(tms->t, 0);
+	check_tm_waits(tms->t, 1);
+	check_tm_waits(tms->t, 2);
+}
+
+/* An abort of commands that another vCPU is removing */
+ATF_TC_WITHOUT_HEAD(abort_while_aborting);
+ATF_TC_BODY(abort_while_aborting, tc)
+{
+	static const uint8_t first[] = { ABORT_TASK, LUN_RESET };
+	struct vcpu_tms tms;
+	struct tctx *t;
+	size_t i;
+
+	for (i = 0; i < nitems(first); i++) {
+		t = new_ready("/a.img");
+		put_read(t, 0, 100, 1);
+		put_read(t, 1, 101, 1);
+		put_read(t, 4, 400, 1);
+		set_attr(t, 4, ORDERED);
+		set_tag(t, 4, 1);
+		ring(t, 0x13);
+		ATF_REQUIRE_EQ(1, blk_npending());
+
+		tms = (struct vcpu_tms){ .t = t, .n = 2,
+		    .func = { ABORT_TASK, QUERY_TASK }, .tag = { 1, 1 } };
+		t_on_done(abort_while_removing, &tms);
+		t_tm(t, 0, first[i], 0, 1);
+		ATF_CHECK_EQ(0x00, tm_answer(t, 1));
+		ATF_CHECK_EQ(0x00, tm_answer(t, 2));
+		/* The reset waits for slot 0 too. */
+		if (first[i] == LUN_RESET)
+			check_tm_waits(t, 0);
+		else
+			ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+		do_blk(BLK_READ, 100, 1);
+		ATF_CHECK_EQ(0, ended(t, 0));
+		ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+		check_unanswered(t, 1);
+		check_unanswered(t, 4);
+		ATF_CHECK_EQ(0, blk_npending());
+	}
+}
+
+static void
+query_while_removing(void *arg)
+{
+	struct vcpu_tms *tms = arg;
+
+	/* Slot 1 is being removed.  Slot 4 is next. */
+	run_on_other_vcpu(send_tms, tms);
+	check_tm_waits(tms->t, 1);
+	/* These two do not have to wait. */
+	ATF_CHECK_EQ(0x00, tm(tms->t, 2, QUERY_TASK, 0, 5));
+	ATF_CHECK_EQ(0x08, tm(tms->t, 2, QUERY_TASK, 0, 0));
+}
+
+/* A query for a command that is removed, but not completed yet */
+ATF_TC_WITHOUT_HEAD(query_while_aborting);
+ATF_TC_BODY(query_while_aborting, tc)
+{
+	struct vcpu_tms tms;
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	put_read(t, 4, 101, 1);
+	ring(t, 0x10);
+	tms = (struct vcpu_tms){ .t = t, .n = 1, .func = { QUERY_TASK },
+	    .tag = { 4 } };
+	t_on_done(query_while_removing, &tms);
+	t_tm(t, 0, ABORT_TASK_SET, 0, 0);
+	/* The query does not wait for slot 0, as the other request does. */
+	ATF_CHECK_EQ(0x00, tm_answer(t, 1));
+	check_tm_waits(t, 0);
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(0x12, t_rd(t, 0x58));
+}
+
+static void
+end_running(void *arg)
+{
+	struct tctx *t = arg;
+
+	/* Slot 5 is still to be removed.  The end of slot 0 changes nothing. */
+	blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, ended(t, 0));
+	check_tm_waits(t, 0);
+	check_tm_waits(t, 1);
+}
+
+static void
+abort_the_last(void *arg)
+{
+	struct vcpu_tms *tms = arg;
+
+	/* Slot 1 is being removed.  The other vCPU goes on with slot 4. */
+	t_on_done(end_running, tms->t);
+	run_on_other_vcpu(send_tms, tms);
+	check_tm_waits(tms->t, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(tms->t, 1));
+}
+
+/* A command ends while others are removed, but not completed yet. */
+ATF_TC_WITHOUT_HEAD(end_while_aborting);
+ATF_TC_BODY(end_while_aborting, tc)
+{
+	struct vcpu_tms tms;
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	put_read(t, 4, 101, 1);
+	put_read(t, 5, 101, 1);
+	ring(t, 0x30);
+	ATF_REQUIRE_EQ(1, blk_npending());
+	tms = (struct vcpu_tms){ .t = t, .n = 1, .func = { ABORT_TASK },
+	    .tag = { 5 } };
+	t_on_done(abort_the_last, &tms);
+	t_tm(t, 0, ABORT_TASK_SET, 0, 0);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 0));
+	ATF_CHECK_EQ(0x32, t_rd(t, 0x58));
+	ATF_CHECK_EQ(0, blk_npending());
+}
+
+static void
+note_map(void *arg)
+{
+
+	*(bool *)arg = true;
+}
+
+struct watched_reset {
+	struct tctx	*t;
+	bool		mapped;		/* guest memory, after the reset */
+};
+
+static void
+reset_and_watch(void *arg)
+{
+	struct watched_reset *reset = arg;
+
+	reset_on_other_vcpu(reset->t);
+	t_on_map(note_map, &reset->mapped);
+}
+
+/* A reset while requests wait for their answer, or are fetched */
+ATF_TC_WITHOUT_HEAD(tm_hce_reset);
+ATF_TC_BODY(tm_hce_reset, tc)
+{
+	struct ufshci_utp_task_mgmt_req_desc saved[8];
+	struct watched_reset reset;
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	t_tm(t, 5, LUN_RESET, 0, 0);
+	memcpy(saved, t_utmrd(t, 0), sizeof(saved));
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	t_up(t);
+	(void)t_irqs(t);
+	/* A slot whose old request still waits takes no new one. */
+	ring_tm(t, 0x21);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	while (blk_npending() > 0)
+		blk_done(0, 0, 0);
+	ATF_CHECK_EQ(0, memcmp(saved, t_utmrd(t, 0), sizeof(saved)));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	check_after_reset(t);
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 5, LUN_RESET, 0, 0));
+	t_wr(t, 0x20, UTMRCS);
+	(void)t_irqs(t);
+
+	/* The reset drops the one that is fetched and those after it. */
+	t_tm_put(t, 0, ABORT_TASK, 0, 0);
+	t_tm_put(t, 1, ABORT_TASK, 0, 0);
+	reset = (struct watched_reset){ .t = t };
+	t_on_map(reset_and_watch, &reset);
+	ring_tm(t, 0x3);
+	ATF_CHECK(!reset.mapped);
+	t_on_map(NULL, NULL);
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+	ATF_CHECK_EQ(-1, tm_service(t, 1));
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	check_after_reset(t);
+
+	/* A bad address from before the reset is not a new bus error. */
+	t_wr(t, 0x70, 0x40000000);			/* UTMRLBA */
+	t_on_map(reset_on_other_vcpu, t);
+	ring_tm(t, 0x1);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	check_after_reset(t);
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	ATF_CHECK_EQ(0x00, tm(t, 1, ABORT_TASK, 0, 0));
+}
+
+/* UFSHCI 5.5.5 and 8.2.1 */
+ATF_TC_WITHOUT_HEAD(tm_bus_error);
+ATF_TC_BODY(tm_bus_error, tc)
+{
+	struct tctx *t;
+
+	t = new_busy("/a.img");
+	t_tm(t, 3, ABORT_TASK, 0, 0);
+	t_wr(t, 0x70, 0x40000000);			/* UTMRLBA */
+	ring_tm(t, 1);
+	ATF_CHECK_EQ(1u << 17, t_rd(t, 0x20));		/* SBFES */
+	ATF_CHECK_EQ(1, t_irqs(t));
+	ATF_CHECK_EQ(0, t_rd(t, 0x60));
+	ATF_CHECK_EQ(0, t_rd(t, 0x80));
+	ATF_CHECK_EQ(0x9, t_rd(t, 0x30));		/* lists not ready */
+	ATF_CHECK_EQ(0x9, t_rd(t, 0x78));
+	t_wr(t, 0x70, 0x2000);
+	t_wr(t, 0x80, 1);
+	t_tm(t, 1, ABORT_TASK, 0, 0);
+	ATF_CHECK_EQ(0x9, t_rd(t, 0x78));
+	ATF_CHECK_EQ(-1, tm_service(t, 1));
+
+	/* An accepted request is still completed. */
+	do_blk(BLK_READ, 100, 1);
+	ATF_CHECK_EQ(0x00, tm_answer(t, 3));
+	ATF_CHECK_EQ(1, t_rd(t, 0x78));
+	do_blk(BLK_READ, 101, 1);
+
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(0, t_rd(t, 0x78));
+	t_up(t);
+	ATF_CHECK_EQ(0x00, tm(t, 0, ABORT_TASK, 0, 0));
+	t_wr(t, 0x20, 0xffffffff);
+
+	/* An address that needs 64 bits */
+	t_wr(t, 0x74, 2);
+	t_tm(t, 0, ABORT_TASK, 0, 0);
+	ATF_CHECK_EQ(1u << 17, t_rd(t, 0x20));
+	ATF_CHECK_EQ(1, t_rd(t, 0x78));
+	ATF_CHECK_EQ(-1, tm_service(t, 0));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, pci_identity);
@@ -7301,6 +8638,36 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, query_queue_busy);
 	ATF_TP_ADD_TC(tp, queue_while_ending);
 	ATF_TP_ADD_TC(tp, reset_during_read);
+
+	ATF_TP_ADD_TC(tp, tm_registers);
+	ATF_TP_ADD_TC(tp, abort_queued);
+	ATF_TP_ADD_TC(tp, abort_running);
+	ATF_TP_ADD_TC(tp, abort_unknown);
+	ATF_TP_ADD_TC(tp, query_task);
+	ATF_TP_ADD_TC(tp, abort_task_set);
+	ATF_TP_ADD_TC(tp, clear_task_set);
+	ATF_TP_ADD_TC(tp, lun_reset);
+	ATF_TP_ADD_TC(tp, lun_reset_late_command);
+	ATF_TP_ADD_TC(tp, lun_reset_wlun);
+	ATF_TP_ADD_TC(tp, tm_errors);
+	ATF_TP_ADD_TC(tp, tm_reject);
+	ATF_TP_ADD_TC(tp, tm_interrupt);
+	ATF_TP_ADD_TC(tp, tm_request_copy);
+	ATF_TP_ADD_TC(tp, tm_order);
+	ATF_TP_ADD_TC(tp, tm_targets);
+	ATF_TP_ADD_TC(tp, tm_initiators);
+	ATF_TP_ADD_TC(tp, abort_twice);
+	ATF_TP_ADD_TC(tp, abort_later_commands);
+	ATF_TP_ADD_TC(tp, abort_split);
+	ATF_TP_ADD_TC(tp, abort_unmap);
+	ATF_TP_ADD_TC(tp, abort_starts_others);
+	ATF_TP_ADD_TC(tp, abort_while_ending);
+	ATF_TP_ADD_TC(tp, tm_initiators_ending);
+	ATF_TP_ADD_TC(tp, abort_while_aborting);
+	ATF_TP_ADD_TC(tp, query_while_aborting);
+	ATF_TP_ADD_TC(tp, end_while_aborting);
+	ATF_TP_ADD_TC(tp, tm_hce_reset);
+	ATF_TP_ADD_TC(tp, tm_bus_error);
 
 	return (atf_no_error());
 }

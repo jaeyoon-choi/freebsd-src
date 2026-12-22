@@ -74,6 +74,9 @@ void	t_cdb(struct tctx *, int slot, uint8_t lun, const uint8_t cdb[16],
 void	t_prdt(struct tctx *, int slot, int n, uint64_t addr, uint32_t len,
 	    uint64_t stride);
 void	t_ring(struct tctx *, uint32_t slots);
+struct ufshci_utp_task_mgmt_req_desc *t_utmrd(struct tctx *, int slot);
+void	t_tm_put(struct tctx *, int slot, uint8_t func, uint8_t lun,
+	    uint8_t tag);			/* without the doorbell */
 void	t_tm(struct tctx *, int slot, uint8_t func, uint8_t lun, uint8_t tag);
 uint64_t t_bar_size(struct tctx *, int bar);
 uint32_t t_uic(struct tctx *, uint8_t op, uint32_t arg1, uint32_t arg3);
@@ -89,6 +92,11 @@ struct ufs_task *t_held(int i);	/* i-th held task, NULL past the last one */
 struct ufs_dev *t_dev(void);	/* device layer of the last request */
 /* func runs once, when the model next maps guest memory. */
 void	t_on_map(void (*func)(void *), void *arg);
+/*
+ * func runs once, when the controller has finished the next task but the device
+ * layer has not returned from ufshci_task_done().
+ */
+void	t_on_done(void (*func)(void *), void *arg);
 int	tm_service(struct tctx *, int slot);	/* -1 before the answer */
 int	t_irqs(struct tctx *);		/* interrupts since the last call */
 bool	t_lintr(struct tctx *);	/* INTx level */

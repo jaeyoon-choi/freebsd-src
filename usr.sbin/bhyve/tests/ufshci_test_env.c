@@ -45,6 +45,7 @@ SET_DECLARE(pci_devemu_set, struct pci_devemu);
 #define	T_TM_SLOTS	8
 #define	T_UIC_NO_RESULT	0xff
 
+#define	T_MAX_OWNED	128	/* by the device layer */
 #define	T_MAX_BLK	256
 #define	T_BLK_LIMIT	(BLOCKIF_RING_MAX + 8)	/* BLOCKIF_MAXREQ */
 #define	T_MAX_DISKS	8
@@ -101,9 +102,14 @@ static struct {
 	_Atomic(struct ufs_dev *) dev;
 	_Atomic(void (*)(void *)) map_func;
 	void		*map_arg;
+	_Atomic(void (*)(void *)) done_func;
+	void		*done_arg;
+	pthread_mutex_t	owned_mtx;	/* protects owned */
+	const void	*owned[T_MAX_OWNED];
 } env = {
 	.next_slot = 4,
 	.blk_mtx = PTHREAD_MUTEX_INITIALIZER,
+	.owned_mtx = PTHREAD_MUTEX_INITIALIZER,
 };
 
 int raw_stdio;
@@ -847,24 +853,106 @@ timer_fail(void)
 	env.timer_fail = true;
 }
 
-/* pci_ufshci_dev.c, by means of the linker's --wrap */
+/*
+ * The calls between the controller and the device layer, by means of the
+ * linker's --wrap.  Every request that the device layer gets has to end once.
+ */
 
 void	__real_ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
 void	__wrap_ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
+void	__real_ufs_dev_task_mgmt(struct ufs_dev *, struct ufs_tm *);
+void	__wrap_ufs_dev_task_mgmt(struct ufs_dev *, struct ufs_tm *);
+void	__real_ufshci_task_done(struct pci_ufshci_softc *, struct ufs_task *);
+void	__wrap_ufshci_task_done(struct pci_ufshci_softc *, struct ufs_task *);
+void	__real_ufshci_tm_done(struct pci_ufshci_softc *, struct ufs_tm *);
+void	__wrap_ufshci_tm_done(struct pci_ufshci_softc *, struct ufs_tm *);
+
+/*
+ * False while the controller runs in this thread and has not called the device
+ * layer.  It ends some requests itself then, which are not in env.owned.
+ */
+static _Thread_local bool in_device = true;
+
+/* Replaces the entry from by the entry to.  NULL is a free entry. */
+static void
+replace_owned(const void *from, const void *to)
+{
+	int i, n;
+
+	n = -1;
+	pthread_mutex_lock(&env.owned_mtx);
+	for (i = 0; i < T_MAX_OWNED; i++) {
+		ATF_REQUIRE_MSG(to == NULL || env.owned[i] != to,
+		    "a request was submitted twice");
+		if (n == -1 && env.owned[i] == from)
+			n = i;
+	}
+	ATF_REQUIRE_MSG(n != -1, from != NULL ?
+	    "a request ended that the device layer does not have" :
+	    "too many requests");
+	env.owned[n] = to;
+	pthread_mutex_unlock(&env.owned_mtx);
+}
 
 void
 __wrap_ufs_dev_submit(struct ufs_dev *dev, struct ufs_task *task)
 {
 
 	env.dev = dev;
+	replace_owned(NULL, task);
 	if (!env.hold) {
+		in_device = true;
 		__real_ufs_dev_submit(dev, task);
+		in_device = false;
 		return;
 	}
 	ATF_REQUIRE(env.nheld < T_SLOTS);
 	env.held[env.nheld++] = task;
 	if (env.hold_func != NULL)
 		env.hold_func(env.hold_arg);
+}
+
+void
+__wrap_ufs_dev_task_mgmt(struct ufs_dev *dev, struct ufs_tm *tm)
+{
+
+	env.dev = dev;
+	replace_owned(NULL, tm);
+	in_device = true;
+	__real_ufs_dev_task_mgmt(dev, tm);
+	in_device = false;
+}
+
+void
+__wrap_ufshci_task_done(struct pci_ufshci_softc *sc, struct ufs_task *task)
+{
+	void (*func)(void *);
+
+	check_unlocked();
+	if (in_device)
+		replace_owned(task, NULL);
+	__real_ufshci_task_done(sc, task);
+	func = atomic_exchange(&env.done_func, NULL);
+	if (func != NULL)
+		func(env.done_arg);
+}
+
+void
+__wrap_ufshci_tm_done(struct pci_ufshci_softc *sc, struct ufs_tm *tm)
+{
+
+	check_unlocked();
+	if (in_device)
+		replace_owned(tm, NULL);
+	__real_ufshci_tm_done(sc, tm);
+}
+
+void
+t_on_done(void (*func)(void *), void *arg)
+{
+
+	env.done_arg = arg;
+	env.done_func = func;
 }
 
 void
@@ -992,8 +1080,11 @@ t_rd(struct tctx *t, uint32_t off)
 void
 t_wr(struct tctx *t, uint32_t off, uint32_t val)
 {
+	bool saved = in_device;
 
+	in_device = false;
 	t->pi->pi_d->pe_barwrite(t->pi, 0, off, 4, val);
+	in_device = saved;
 }
 
 #define	T_REG(reg)	offsetof(struct ufshci_registers, reg)
@@ -1179,7 +1270,7 @@ t_ring(struct tctx *t, uint32_t slots)
 	t_wr(t, T_REG(utrldbr), slots);
 }
 
-static struct ufshci_utp_task_mgmt_req_desc *
+struct ufshci_utp_task_mgmt_req_desc *
 t_utmrd(struct tctx *t, int slot)
 {
 
@@ -1189,7 +1280,7 @@ t_utmrd(struct tctx *t, int slot)
 }
 
 void
-t_tm(struct tctx *t, int slot, uint8_t func, uint8_t lun, uint8_t tag)
+t_tm_put(struct tctx *t, int slot, uint8_t func, uint8_t lun, uint8_t tag)
 {
 	struct ufshci_utp_task_mgmt_req_desc *utmrd;
 	struct ufshci_task_mgmt_request_upiu *upiu;
@@ -1207,7 +1298,13 @@ t_tm(struct tctx *t, int slot, uint8_t func, uint8_t lun, uint8_t tag)
 	upiu->header.ext_iid_or_function = func;
 	upiu->input_param1 = htobe32(lun);
 	upiu->input_param2 = htobe32(tag);
+}
 
+void
+t_tm(struct tctx *t, int slot, uint8_t func, uint8_t lun, uint8_t tag)
+{
+
+	t_tm_put(t, slot, func, lun, tag);
 	t_wr(t, T_REG(utmrldbr), 1u << slot);
 }
 

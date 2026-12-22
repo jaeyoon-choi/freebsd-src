@@ -64,6 +64,8 @@ struct ufs_mode_pages {
 };
 
 TAILQ_HEAD(ufs_task_list, ufs_task);
+TAILQ_HEAD(ufs_ending_list, ufs_ending);
+TAILQ_HEAD(ufs_tm_list, ufs_tm);
 
 /* An LU that is present, or a well-known LU */
 struct ufs_lu {
@@ -90,6 +92,16 @@ struct ufs_lu {
 	struct ufs_task_list	running;
 	int			nrunning;	/* up to UFS_LU_INFLIGHT */
 	int			nexclusive;	/* those that are not Simple */
+	/*
+	 * A task management request in tms waits for the commands that it
+	 * cancels or asks for.  Such a command is in running, in aborted
+	 * (removed from waiting and not completed yet) or, while the
+	 * controller completes it, in ending.
+	 */
+	struct ufs_tm_list	tms;
+	struct ufs_task_list	aborted;
+	struct ufs_ending_list	ending;
+	uint64_t		next_seq;	/* counts the commands */
 };
 
 struct ufs_dev {
@@ -152,6 +164,7 @@ struct ufs_task {
 	/* SCSI private */
 	struct ufs_dev	*dev;
 	struct ufs_lu	*lu;
+	uint64_t	seq;		/* the order of arrival at lu */
 	uint8_t		attr;		/* UFS_ATTR_* */
 	uint64_t	lba;		/* the range in the CDB */
 	uint32_t	blocks;
@@ -179,18 +192,37 @@ struct ufs_task {
 	bool		prdt_2dw;	/* CONFIG.2DWPRDTEN of the request */
 };
 
+/* A task management request */
+struct ufs_tm {
+	TAILQ_ENTRY(ufs_tm) link;	/* owned by the device layer */
+	uint8_t		req[UFSHCI_UTP_TASK_MGMT_REQ_SIZE];
+	uint8_t		resp[UFSHCI_UTP_TASK_MGMT_RESP_SIZE];
+
+	/* SCSI private */
+	uint64_t	seq;		/* commands from here on are later */
+	uint8_t		func;
+	uint8_t		iid;
+	uint8_t		tag;		/* of the command, not of req */
+
+	/* Controller private */
+	struct ufshci_utp_task_mgmt_req_desc *guest_utmrd;
+	bool		interrupt;
+};
+
 /*
  * Device layer, called by the controller.  The nvlist must have "ser".
  * ufs_dev_create() prints why it fails and sets errno.
  */
 struct ufs_dev *ufs_dev_create(struct pci_ufshci_softc *, nvlist_t *);
 void	ufs_dev_submit(struct ufs_dev *, struct ufs_task *);
+void	ufs_dev_task_mgmt(struct ufs_dev *, struct ufs_tm *);
 
 /*
  * Controller, called by the device layer with no locks held.  The controller
  * may use the task for a new request before ufshci_task_done() returns.
  */
 void	ufshci_task_done(struct pci_ufshci_softc *, struct ufs_task *);
+void	ufshci_tm_done(struct pci_ufshci_softc *, struct ufs_tm *);
 struct pci_devinst *ufshci_devinst(struct pci_ufshci_softc *);
 /*
  * These two walk the data buffer of the task from its start and share the
@@ -215,9 +247,9 @@ enum ufs_xfer ufshci_task_copy(struct pci_ufshci_softc *, struct ufs_task *,
 
 /*
  * Query and SCSI, called by the device layer.  ufs_query_exec() only fills in
- * the response.  ufs_scsi_submit() completes the task itself, maybe before it
- * returns.  ufs_scsi_init() comes before ufs_scsi_add_lu(), which prints why it
- * fails and returns an errno value.
+ * the response.  ufs_scsi_submit() and ufs_scsi_task_mgmt() complete the
+ * request themselves, maybe before they return.  ufs_scsi_init() comes before
+ * ufs_scsi_add_lu(), which prints why it fails and returns an errno value.
  */
 void	ufs_query_init(struct ufs_dev *);
 void	ufs_query_exec(struct ufs_dev *, struct ufs_task *);
@@ -225,12 +257,15 @@ void	ufs_query_reset(struct ufs_dev *);
 void	ufs_scsi_init(struct ufs_dev *);
 int	ufs_scsi_add_lu(struct ufs_dev *, int lun, nvlist_t *);
 void	ufs_scsi_submit(struct ufs_dev *, struct ufs_task *);
+void	ufs_scsi_task_mgmt(struct ufs_dev *, struct ufs_tm *);
 /* Whether an LU has a command that is not answered.  Takes the LU locks. */
 bool	ufs_scsi_busy(struct ufs_dev *);
 
 /* Device layer, called by query and SCSI. */
 /* Starts a response UPIU that has no data segment. */
 void	*ufs_dev_response(struct ufs_task *, uint8_t type);
+/* Completes a task management request.  Called with no locks held. */
+void	ufs_dev_tm_done(struct ufs_dev *, struct ufs_tm *, uint8_t service);
 /* Never NULL for lun < UFS_MAX_LU. */
 const struct ufs_lu_info *ufs_dev_lu_info(struct ufs_dev *, int lun);
 /* bCurrentPowerMode */

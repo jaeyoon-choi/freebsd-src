@@ -8,6 +8,7 @@
 /* UFS device emulation: takes request UPIUs and answers them. */
 
 #include <sys/param.h>
+#include <sys/endian.h>
 
 #include <errno.h>
 #include <pthread.h>
@@ -147,18 +148,19 @@ ufs_dev_response(struct ufs_task *t, uint8_t type)
 	return (resp);
 }
 
-/* The answer to an invalid Transaction Type, UFS 2.2 section 10.7.10 */
+/*
+ * The answer to an invalid Transaction Type, UFS 2.2 section 10.7.10.  resp has
+ * the type and the task tag already.
+ */
 static void
-ufs_dev_reject(struct ufs_task *t)
+ufs_dev_reject(const struct ufshci_upiu_header *req,
+    struct ufshci_upiu_header *resp)
 {
-	const struct ufshci_upiu_header *req = (const void *)t->req;
-	struct ufshci_upiu_header *resp;
 
-	resp = ufs_dev_response(t, UFSHCI_UPIU_TRANSACTION_CODE_REJECT_UPIU);
 	resp->lun = req->lun;
 	resp->iid = req->iid;
 	resp->response = UFSHCI_RESPONSE_CODE_TARGET_FAILURE;
-	t->resp[UFS_REJECT_STATUS_OFFSET] = UFS_REJECT_INVALID_TYPE;
+	((uint8_t *)resp)[UFS_REJECT_STATUS_OFFSET] = UFS_REJECT_INVALID_TYPE;
 }
 
 void
@@ -181,8 +183,55 @@ ufs_dev_submit(struct ufs_dev *dev, struct ufs_task *t)
 		ufs_scsi_submit(dev, t);
 		break;
 	default:
-		ufs_dev_reject(t);
+		ufs_dev_reject(req, ufs_dev_response(t,
+		    UFSHCI_UPIU_TRANSACTION_CODE_REJECT_UPIU));
 		ufshci_task_done(dev->sc, t);
 		break;
 	}
+}
+
+static void *
+ufs_dev_tm_response(struct ufs_tm *tm, uint8_t type)
+{
+	const struct ufshci_upiu_header *req = (const void *)tm->req;
+	struct ufshci_upiu_header *resp = (void *)tm->resp;
+
+	memset(tm->resp, 0, sizeof(tm->resp));
+	resp->trans_type = type;
+	resp->lun = req->lun;
+	resp->task_tag = req->task_tag;
+	resp->iid = req->iid;
+	return (resp);
+}
+
+/* UFS 2.2 section 10.7.7 */
+void
+ufs_dev_tm_done(struct ufs_dev *dev, struct ufs_tm *tm, uint8_t service)
+{
+	struct ufshci_task_mgmt_response_upiu *resp;
+
+	resp = ufs_dev_tm_response(tm,
+	    UFSHCI_UPIU_TRANSACTION_CODE_TASK_MANAGEMENT_RESPONSE);
+	if (service != UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_COMPLETE &&
+	    service != UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_SUCCEEDED)
+		resp->header.response = UFSHCI_RESPONSE_CODE_TARGET_FAILURE;
+	resp->output_param1 = htobe32(service);
+	ufshci_tm_done(dev->sc, tm);
+}
+
+void
+ufs_dev_task_mgmt(struct ufs_dev *dev, struct ufs_tm *tm)
+{
+	const struct ufshci_upiu_header *req = (const void *)tm->req;
+
+	/* As in ufs_dev_submit(), all bits of the type count. */
+	if (req->trans_type !=
+	    UFSHCI_UPIU_TRANSACTION_CODE_TASK_MANAGEMENT_REQUEST) {
+		ufs_dev_reject(req, ufs_dev_tm_response(tm,
+		    UFSHCI_UPIU_TRANSACTION_CODE_REJECT_UPIU));
+		ufshci_tm_done(dev->sc, tm);
+		return;
+	}
+	/* Completes the request itself, maybe later in another thread. */
+	ufs_scsi_task_mgmt(dev, tm);
 }
