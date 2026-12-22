@@ -22,6 +22,19 @@
 #define sim2ctrlr(sim) ((struct ufshci_controller *)cam_sim_softc(sim))
 
 /*
+ * The 6-byte format can describe 256 bytes. The same answer to a MODE
+ * SENSE(10) is 4 bytes longer, because its header is longer.
+ */
+#define UFSHCI_MODE_SENSE_10_LEN (256 + 4)
+
+/* A MODE SENSE(6) that is sent as MODE SENSE(10), with its own buffer. */
+struct ufshci_mode_sense_6 {
+	union ccb *ccb;
+	uint32_t len; /* Bytes that the caller accepts */
+	uint8_t data[UFSHCI_MODE_SENSE_10_LEN] __aligned(8);
+};
+
+/*
  * The transport says whether the command reached the device, and the
  * response says what the device made of it. The SCSI result is read out
  * of the response here, so the error flag is not used.
@@ -115,6 +128,79 @@ ufshci_sim_illegal_request(union ccb *ccb)
 }
 
 /*
+ * Replace the MODE SENSE(6) in the UPIU by a MODE SENSE(10) for the same page.
+ */
+static void
+ufshci_sim_mode_sense_6_prepare(struct ufshci_mode_sense_6 *ms6,
+    struct ufshci_cmd_command_upiu *upiu)
+{
+	struct ccb_scsiio *csio = &ms6->ccb->csio;
+	struct scsi_mode_sense_10 *cdb10;
+	struct scsi_mode_sense_6 cdb6;
+
+	memcpy(&cdb6, upiu->cdb, sizeof(cdb6));
+
+	/* Without CAM_DIR_IN, the buffer may not be writable. */
+	if ((csio->ccb_h.flags & CAM_DIR_MASK) == CAM_DIR_IN)
+		ms6->len = min(csio->dxfer_len, cdb6.length);
+
+	memset(upiu->cdb, 0, sizeof(upiu->cdb));
+	cdb10 = (struct scsi_mode_sense_10 *)upiu->cdb;
+	cdb10->opcode = MODE_SENSE_10;
+	/* UFS has no block descriptors. UFS 2.2 11.3.4 requires DBD = 1. */
+	cdb10->byte2 = SMS_DBD;
+	cdb10->page = cdb6.page;
+	cdb10->subpage = cdb6.subpage;
+	scsi_ulto2b(sizeof(ms6->data), cdb10->length);
+	cdb10->control = cdb6.control;
+}
+
+/*
+ * Give the caller the answer in the 6-byte format. A length that does not
+ * fit the one byte of the short header is reported as 255.
+ */
+static void
+ufshci_sim_mode_sense_6_copy(struct ufshci_mode_sense_6 *ms6)
+{
+	struct ccb_scsiio *csio = &ms6->ccb->csio;
+	struct scsi_mode_header_10 hdr10;
+	struct scsi_mode_header_6 *hdr6;
+	uint32_t len, total;
+
+	memcpy(&hdr10, ms6->data, sizeof(hdr10));
+	total = scsi_2btoul(hdr10.data_length) + sizeof(hdr10.data_length);
+	total = max(total, sizeof(hdr10));
+
+	/* The pages stay in place, and the short header goes before them. */
+	hdr6 = (struct scsi_mode_header_6 *)(ms6->data + sizeof(hdr10) -
+	    sizeof(*hdr6));
+	total = min(total - sizeof(hdr10) + sizeof(*hdr6), UINT8_MAX + 1);
+	hdr6->data_length = total - sizeof(hdr6->data_length);
+	hdr6->medium_type = hdr10.medium_type;
+	hdr6->dev_spec = hdr10.dev_spec;
+	hdr6->blk_desc_len = min(scsi_2btoul(hdr10.blk_desc_len), UINT8_MAX);
+
+	len = min(ms6->len, total);
+	memcpy(csio->data_ptr, hdr6, len);
+	csio->resid = csio->dxfer_len - len;
+}
+
+static void
+ufshci_sim_mode_sense_6_done(void *arg, const struct ufshci_completion *cpl,
+    bool error)
+{
+	struct ufshci_mode_sense_6 *ms6 = arg;
+	union ccb *ccb = ms6->ccb;
+
+	if (!error && cpl->response_upiu.header.ext_iid_or_status ==
+	    SCSI_STATUS_OK)
+		ufshci_sim_mode_sense_6_copy(ms6);
+	free(ms6, M_UFSHCI);
+
+	ufshci_sim_scsiio_done(ccb, cpl, error);
+}
+
+/*
  * The SCSI LUN format and the UFS UPIU LUN format are different.
  * This function converts the SCSI LUN format to the UFS UPIU LUN format.
  */
@@ -153,28 +239,17 @@ static void
 ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 {
 	struct ccb_scsiio *csio = &ccb->csio;
+	struct ufshci_mode_sense_6 *ms6 = NULL;
 	struct ufshci_request *req;
 	void *payload;
 	struct ufshci_cmd_command_upiu *upiu;
 	uint8_t *cdb;
-	uint32_t payload_len;
+	uint32_t payload_len, dir;
 	struct ufshci_controller *ctrlr;
 	uint8_t data_direction, flags;
+	ufshci_cb_fn_t cb_fn;
+	void *cb_arg;
 	int error;
-
-	/* UFS device cannot process these commands */
-	if (csio->cdb_io.cdb_bytes[0] == MODE_SENSE_6 ||
-	    csio->cdb_io.cdb_bytes[0] == MODE_SELECT_6 ||
-	    csio->cdb_io.cdb_bytes[0] == READ_12 ||
-	    csio->cdb_io.cdb_bytes[0] == WRITE_12) {
-		ufshci_sim_illegal_request(ccb);
-		return;
-	}
-
-	ctrlr = sim2ctrlr(sim);
-	payload = csio->data_ptr;
-
-	payload_len = csio->dxfer_len;
 
 	if (csio->ccb_h.flags & CAM_CDB_POINTER)
 		cdb = csio->cdb_io.cdb_ptr;
@@ -187,14 +262,50 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 		return;
 	}
 
+	/* UFS device cannot process these commands */
+	if (cdb[0] == MODE_SELECT_6 || cdb[0] == READ_12 ||
+	    cdb[0] == WRITE_12) {
+		ufshci_sim_illegal_request(ccb);
+		return;
+	}
+
+	ctrlr = sim2ctrlr(sim);
+	payload = csio->data_ptr;
+	payload_len = csio->dxfer_len;
+	dir = csio->ccb_h.flags & CAM_DIR_MASK;
+	cb_fn = ufshci_sim_scsiio_done;
+	cb_arg = ccb;
+
+	if (cdb[0] == MODE_SENSE_6) {
+		/* The answer is copied, so it needs a virtual address. */
+		if ((csio->ccb_h.flags & CAM_DATA_MASK) != CAM_DATA_VADDR) {
+			ccb->ccb_h.status = CAM_REQ_INVALID;
+			xpt_done(ccb);
+			return;
+		}
+		ms6 = malloc(sizeof(*ms6), M_UFSHCI, M_NOWAIT | M_ZERO);
+		if (ms6 == NULL) {
+			ccb->ccb_h.status = CAM_RESRC_UNAVAIL;
+			xpt_done(ccb);
+			return;
+		}
+		ms6->ccb = ccb;
+		payload = ms6->data;
+		payload_len = sizeof(ms6->data);
+		dir = CAM_DIR_IN;
+		cb_fn = ufshci_sim_mode_sense_6_done;
+		cb_arg = ms6;
+	}
+
 	/* TODO: Check other data type */
 	if ((csio->ccb_h.flags & CAM_DATA_MASK) == CAM_DATA_BIO)
 		req = ufshci_allocate_request_bio((struct bio *)payload,
-		    M_NOWAIT, ufshci_sim_scsiio_done, ccb);
+		    M_NOWAIT, cb_fn, cb_arg);
 	else
 		req = ufshci_allocate_request_vaddr(payload, payload_len,
-		    M_NOWAIT, ufshci_sim_scsiio_done, ccb);
+		    M_NOWAIT, cb_fn, cb_arg);
 	if (req == NULL) {
+		free(ms6, M_UFSHCI);
 		ccb->ccb_h.status = CAM_RESRC_UNAVAIL;
 		xpt_done(ccb);
 		return;
@@ -203,7 +314,7 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	req->request_size = sizeof(struct ufshci_cmd_command_upiu);
 	req->response_size = sizeof(struct ufshci_cmd_response_upiu);
 
-	switch (ccb->ccb_h.flags & CAM_DIR_MASK) {
+	switch (dir) {
 	case CAM_DIR_IN:
 		data_direction = UFSHCI_DATA_DIRECTION_FROM_TGT_TO_SYS;
 		flags = UFSHCI_OPERATIONAL_FLAG_R;
@@ -234,6 +345,8 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	upiu->expected_data_transfer_length = htobe32(payload_len);
 
 	memcpy(upiu->cdb, cdb, csio->cdb_len);
+	if (ms6 != NULL)
+		ufshci_sim_mode_sense_6_prepare(ms6, upiu);
 
 	ccb->ccb_h.status |= CAM_SIM_QUEUED;
 	error = ufshci_ctrlr_submit_transfer_request(ctrlr, req);
@@ -245,11 +358,13 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 		xpt_freeze_devq(ccb->ccb_h.path, 1);
 		ccb->ccb_h.status = CAM_REQUEUE_REQ | CAM_DEV_QFRZN;
 		ufshci_free_request(req);
+		free(ms6, M_UFSHCI);
 		xpt_done(ccb);
 		return;
 	} else if (error) {
 		ccb->ccb_h.status = CAM_REQ_INVALID;
 		ufshci_free_request(req);
+		free(ms6, M_UFSHCI);
 		xpt_done(ccb);
 		return;
 	}
