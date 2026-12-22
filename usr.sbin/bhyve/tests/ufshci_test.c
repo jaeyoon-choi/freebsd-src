@@ -19,6 +19,7 @@
 #include <atf-c.h>
 #include <pthread.h>
 #include <pthread_np.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -2901,6 +2902,545 @@ ATF_TC_BODY(prdt_65535, tc)
 	ATF_CHECK_EQ(UFS_XFER_SHORT, next_iov(t, task, 4096));
 }
 
+/* UTRIACR, UFSHCI 5.3.11 */
+#define	IAEN	(1u << 31)
+#define	IAPWEN	(1u << 24)
+#define	IASB	(1u << 20)
+#define	CTR	(1u << 16)
+
+/* Puts a regular command, one with I = 0, into slot. */
+static void
+regular_command(struct tctx *t, int slot)
+{
+	static const uint8_t test_unit_ready[16];
+
+	t_cdb(t, slot, 0, test_unit_ready,
+	    UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER, 0, 0);
+	t_utrd(t, slot)->interrupt = 0;
+}
+
+static void
+run_regular(struct tctx *t, int slot)
+{
+
+	regular_command(t, slot);
+	t_ring(t, 1u << slot);
+	check_completed(t, slot, 0);
+}
+
+static struct tctx *
+ia_new(uint32_t utriacr)
+{
+	struct tctx *t;
+
+	t = t_new("");
+	ATF_REQUIRE(t != NULL);
+	t_up(t);
+	t_wr(t, 0x4c, utriacr);
+	(void)t_irqs(t);
+	(void)timer_starts();
+	return (t);
+}
+
+/* Checks IS, the interrupts since the last check, and IASB. */
+static void
+check_ia(struct tctx *t, bool utrcs, bool iasb)
+{
+
+	ATF_CHECK_EQ(utrcs, t_rd(t, 0x20));
+	ATF_CHECK_EQ(utrcs, t_irqs(t));
+	ATF_CHECK_EQ(iasb ? IASB : 0, t_rd(t, 0x4c) & IASB);
+	t_wr(t, 0x20, 1);
+}
+
+/* UFSHCI 5.3.11, IACTH */
+ATF_TC_WITHOUT_HEAD(ia_count);
+ATF_TC_BODY(ia_count, tc)
+{
+	struct tctx *t;
+	int i;
+
+	t = ia_new(0x81010200);
+	run_regular(t, 0);
+	check_ia(t, false, true);
+	run_regular(t, 1);
+	check_ia(t, true, true);
+
+	/* The counter stops at IACTH until it is reset. */
+	run_regular(t, 2);
+	run_regular(t, 3);
+	t_wr(t, 0x4c, 0x81000200);
+	check_ia(t, false, true);
+	t_wr(t, 0x4c, 0x80010000);
+	check_ia(t, false, false);
+	run_regular(t, 0);
+	check_ia(t, false, true);
+	run_regular(t, 0);
+	check_ia(t, true, true);
+
+	t_wr(t, 0x4c, 0x81010100);
+	run_regular(t, 0);
+	check_ia(t, true, true);
+
+	/* The highest threshold, and requests that one write starts */
+	t_wr(t, 0x4c, 0x81011f00);
+	for (i = 0; i < 31; i++)
+		regular_command(t, i);
+	t_ring(t, 0x3fffffff);
+	check_ia(t, false, true);
+	t_ring(t, 1u << 30);
+	check_ia(t, true, true);
+
+	/* IATOVAL was 0 all the time. */
+	ATF_CHECK_EQ(0, timer_starts());
+	ATF_CHECK_EQ(0, timer_msecs());
+}
+
+/* UFSHCI 5.3.11, IATOVAL */
+ATF_TC_WITHOUT_HEAD(ia_timer);
+ATF_TC_BODY(ia_timer, tc)
+{
+	struct tctx *t;
+
+	t = ia_new(0x81010664);
+	ATF_CHECK_EQ(0, timer_msecs());
+	/* The kernel goes on running a disabled timer. */
+	ATF_CHECK(timer_period() > 1000);
+	run_regular(t, 0);
+	ATF_CHECK_EQ(4, timer_msecs());			/* 100 * 40 us */
+	ATF_CHECK_EQ(1, timer_starts());
+	check_ia(t, false, true);
+
+	/* The time counts from the first response. */
+	run_regular(t, 1);
+	ATF_CHECK_EQ(0, timer_starts());
+	check_ia(t, false, true);
+	timer_fire();
+	check_ia(t, true, true);
+	ATF_CHECK_EQ(0, timer_msecs());
+
+	/* It does not run again before it is reset, but responses count. */
+	run_regular(t, 0);
+	run_regular(t, 0);
+	run_regular(t, 0);
+	check_ia(t, false, true);
+	run_regular(t, 0);
+	check_ia(t, true, true);
+	ATF_CHECK_EQ(0, timer_starts());
+	t_wr(t, 0x4c, 0x80010000);
+	ATF_CHECK_EQ(0, timer_msecs());
+	run_regular(t, 0);
+	ATF_CHECK_EQ(4, timer_msecs());
+
+	/* Reaching IACTH does not stop it. */
+	t_wr(t, 0x4c, 0x81010164);
+	run_regular(t, 0);
+	check_ia(t, true, true);
+	ATF_CHECK_EQ(4, timer_msecs());
+	timer_fire();
+	check_ia(t, true, true);
+	ATF_CHECK_EQ(0, timer_msecs());
+}
+
+/* mevent has a resolution of 1 ms. */
+ATF_TC_WITHOUT_HEAD(ia_timer_rounding);
+ATF_TC_BODY(ia_timer_rounding, tc)
+{
+	static const struct {
+		uint8_t	iatoval;
+		int	msecs;
+	} cases[] = {
+		{ 0, 0 }, { 1, 1 }, { 25, 1 }, { 26, 2 }, { 50, 2 },
+		{ 51, 3 }, { 250, 10 }, { 251, 11 }, { 0xff, 11 },
+	};
+	struct tctx *t;
+	size_t i;
+
+	t = ia_new(0);
+	for (i = 0; i < nitems(cases); i++) {
+		t_wr(t, 0x4c, 0x81010600 | cases[i].iatoval);
+		run_regular(t, 0);
+		ATF_CHECK_EQ_MSG(cases[i].msecs, timer_msecs(),
+		    "IATOVAL %u gives %d ms", cases[i].iatoval, timer_msecs());
+		check_ia(t, false, true);
+	}
+}
+
+/* With IACTH 0 nothing is counted, but the timer still works. */
+ATF_TC_WITHOUT_HEAD(ia_timer_only);
+ATF_TC_BODY(ia_timer_only, tc)
+{
+	struct tctx *t;
+
+	t = ia_new(0x81010064);
+	run_regular(t, 0);
+	run_regular(t, 0);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(4, timer_msecs());
+	ATF_CHECK_EQ(1, timer_starts());
+	timer_fire();
+	check_ia(t, true, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+	run_regular(t, 0);
+	ATF_CHECK_EQ(0, timer_msecs());
+
+	/* Neither a count nor a time */
+	t_wr(t, 0x4c, 0x81010000);
+	run_regular(t, 0);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+}
+
+ATF_TC_WITHOUT_HEAD(ia_reset);
+ATF_TC_BODY(ia_reset, tc)
+{
+	struct tctx *t;
+
+	t = ia_new(0x81010664);
+	run_regular(t, 0);
+	ATF_CHECK_EQ(4, timer_msecs());
+	t_wr(t, 0x4c, 0x80010000);
+	ATF_CHECK_EQ(0x80000664, t_rd(t, 0x4c));
+	ATF_CHECK_EQ(0, timer_msecs());
+	ATF_CHECK(timer_period() > 1000);
+
+	/* An expiry that comes too late has nothing to report. */
+	timer_fire_late();
+	check_ia(t, false, false);
+
+	/* It does not use up the next start either. */
+	(void)timer_starts();
+	run_regular(t, 0);
+	ATF_CHECK_EQ(1, timer_starts());
+	ATF_CHECK_EQ(4, timer_msecs());
+	check_ia(t, false, true);
+
+	/* When it comes after that start, the interrupt is early, not lost. */
+	timer_fire_late();
+	check_ia(t, true, true);
+	ATF_CHECK_EQ(0, timer_msecs());
+	timer_fire_late();
+	check_ia(t, false, true);
+}
+
+/* UFSHCI 5.3.1, 5.3.11, 6.1.1 (UTRD bit I) and 7.2.3 */
+ATF_TC_WITHOUT_HEAD(ia_exceptions);
+ATF_TC_BODY(ia_exceptions, tc)
+{
+	struct ufshci_upiu_header *header;
+	struct tctx *t;
+
+	/* NOP IN and QUERY RESPONSE UPIUs are not counted. */
+	t = ia_new(0x81010264);
+	t_nop(t, 0);
+	t_utrd(t, 0)->interrupt = 0;
+	t_query(t, 1, UFSHCI_QUERY_FUNC_STANDARD_READ_REQUEST,
+	    UFSHCI_QUERY_OPCODE_READ_FLAG, 1, 0, 0, 0);
+	t_utrd(t, 1)->interrupt = 0;
+	t_ring(t, 0x3);
+	check_completed(t, 0, 0);
+	check_completed(t, 1, 0);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+
+	/* Nor is a command with I = 1, which interrupts at once. */
+	regular_command(t, 0);
+	t_utrd(t, 0)->interrupt = 1;
+	t_ring(t, 1);
+	check_ia(t, true, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+
+	/* An error interrupts at once too, but it is counted. */
+	regular_command(t, 0);
+	t_utrd(t, 0)->response_upiu_length = 7;
+	t_ring(t, 1);
+	check_completed(t, 0, 0x04);
+	check_ia(t, true, true);
+	ATF_CHECK_EQ(4, timer_msecs());
+
+	/* One interrupt, also when the error is the one that reaches IACTH */
+	regular_command(t, 0);
+	t_utrd(t, 0)->command_type = 0;
+	t_ring(t, 1);
+	check_completed(t, 0, 0x01);
+	check_ia(t, true, true);
+	run_regular(t, 0);
+	check_ia(t, false, true);
+
+	/* An error without a response, after a NOP IN in the same slot */
+	t_wr(t, 0x4c, 0x80010000);
+	t_nop(t, 0);
+	t_utrd(t, 0)->interrupt = 0;
+	t_ring(t, 1);
+	check_ia(t, false, false);
+	regular_command(t, 0);
+	t_utrd(t, 0)->command_type = 0;
+	t_ring(t, 1);
+	check_ia(t, true, true);
+
+	/* A NOP IN that ends with an error */
+	t_wr(t, 0x4c, 0x80010000);
+	t_nop(t, 0);
+	t_utrd(t, 0)->interrupt = 0;
+	t_utrd(t, 0)->response_upiu_length = 7;
+	t_ring(t, 1);
+	check_completed(t, 0, 0x04);
+	check_ia(t, true, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+
+	/* A REJECT UPIU is a response like any other. */
+	t_nop(t, 0);
+	t_utrd(t, 0)->interrupt = 0;
+	header = t_mem(t, t_utrd(t, 0)->utp_command_descriptor_base_address);
+	header->trans_type = 0x1f;
+	t_ring(t, 1);
+	check_ia(t, false, true);
+	ATF_CHECK_EQ(4, timer_msecs());
+}
+
+ATF_TC_WITHOUT_HEAD(ia_disabled);
+ATF_TC_BODY(ia_disabled, tc)
+{
+	struct tctx *t;
+
+	/* Parameters without IAEN */
+	t = ia_new(0x01010101);
+	ATF_CHECK_EQ(0x00000101, t_rd(t, 0x4c));
+	run_regular(t, 0);
+	run_regular(t, 1);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+	regular_command(t, 0);
+	t_utrd(t, 0)->interrupt = 1;
+	t_ring(t, 1);
+	check_ia(t, true, false);
+	regular_command(t, 0);
+	t_utrd(t, 0)->command_type = 0;
+	t_ring(t, 1);
+	check_ia(t, true, false);
+
+	/* What came while it was disabled is not counted later. */
+	t_wr(t, 0x4c, 0x81000264);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+
+	/* Disabling stops the timer, enabling runs it again. */
+	run_regular(t, 0);
+	ATF_CHECK_EQ(4, timer_msecs());
+	t_wr(t, 0x4c, 0);
+	ATF_CHECK_EQ(0, timer_msecs());
+	ATF_CHECK_EQ(0x00000264 | IASB, t_rd(t, 0x4c));
+	timer_fire_late();
+	run_regular(t, 0);
+	check_ia(t, false, true);
+	t_wr(t, 0x4c, 0x80000000);
+	ATF_CHECK_EQ(4, timer_msecs());
+	check_ia(t, false, true);
+	timer_fire();
+	check_ia(t, true, true);
+}
+
+/*
+ * Every combination of the control bits and the limits of the parameters,
+ * written when one response is counted and the timer runs
+ */
+ATF_TC_WITHOUT_HEAD(ia_write);
+ATF_TC_BODY(ia_write, tc)
+{
+	static const uint32_t params[] = {
+		0x0000, 0x0001, 0x00ff, 0x0100, 0x0164, 0x0201, 0x1f00, 0x1fff,
+	};
+	struct tctx *t;
+	size_t i;
+	uint32_t expected, value;
+	int bits, msecs;
+	bool counted, enabled, utrcs;
+
+	t = ia_new(0xffffffff);
+	ATF_CHECK_EQ(0x80001fff, t_rd(t, 0x4c));
+	t_wr(t, 0x4c, 0x7effffff);
+	ATF_CHECK_EQ(0x00001fff, t_rd(t, 0x4c));
+
+	for (i = 0; i < 16 * nitems(params); i++) {
+		t_wr(t, 0x4c, 0x81010664);
+		run_regular(t, 0);
+		ATF_REQUIRE_EQ(0x80000664 | IASB, t_rd(t, 0x4c));
+		ATF_REQUIRE_EQ(4, timer_msecs());
+		(void)timer_starts();
+
+		value = params[i % nitems(params)] | 0x7eeee000; /* reserved */
+		bits = i / nitems(params);
+		value |= (bits & 1) != 0 ? IAEN : 0;
+		value |= (bits & 2) != 0 ? IAPWEN : 0;
+		value |= (bits & 4) != 0 ? CTR : 0;
+		value |= (bits & 8) != 0 ? IASB : 0;
+		t_wr(t, 0x4c, value);
+
+		enabled = (value & IAEN) != 0;
+		counted = (value & CTR) == 0;
+		expected = (value & IAPWEN) != 0 ?
+		    params[i % nitems(params)] : 0x0664;
+		msecs = enabled && counted ?
+		    howmany((expected & 0xff) * 40, 1000) : 0;
+		/* The count may have reached a lower IACTH already. */
+		utrcs = enabled && counted && (expected & 0x1f00) == 0x0100;
+		ATF_CHECK_EQ_MSG(expected | (value & IAEN) |
+		    (counted ? IASB : 0), t_rd(t, 0x4c),
+		    "%#x reads %#x", value, t_rd(t, 0x4c));
+		ATF_CHECK_EQ_MSG(msecs, timer_msecs(),
+		    "%#x gives %d ms", value, timer_msecs());
+		/* Only new parameters start the time again. */
+		ATF_CHECK_EQ_MSG(msecs != 0 && (value & IAPWEN) != 0,
+		    timer_starts(), "%#x", value);
+		ATF_CHECK_EQ_MSG(utrcs, t_rd(t, 0x20), "%#x", value);
+		t_wr(t, 0x20, 1);
+		timer_fire_late();
+		ATF_CHECK_EQ_MSG(msecs != 0, t_rd(t, 0x20), "%#x", value);
+		t_wr(t, 0x20, 1);
+	}
+}
+
+/* A reset of the controller clears the count and stops the timer. */
+ATF_TC_WITHOUT_HEAD(ia_hce_reset);
+ATF_TC_BODY(ia_hce_reset, tc)
+{
+	struct tctx *t;
+
+	t = ia_new(0x81010264);
+	run_regular(t, 0);
+	ATF_CHECK_EQ(4, timer_msecs());
+	t_wr(t, 0x34, 0);
+	ATF_CHECK_EQ(0, timer_msecs());
+	ATF_CHECK(timer_period() > 1000);
+	ATF_CHECK_EQ(0, t_rd(t, 0x4c));
+	timer_fire_late();
+	check_ia(t, false, false);
+
+	t_up(t);
+	timer_fire_late();
+	check_ia(t, false, false);
+	/* No CTR here: the count starts at 0 without it. */
+	t_wr(t, 0x4c, 0x81000264);
+	timer_fire_late();
+	check_ia(t, false, false);
+	run_regular(t, 0);
+	check_ia(t, false, true);
+	ATF_CHECK_EQ(4, timer_msecs());
+	run_regular(t, 0);
+	check_ia(t, true, true);
+}
+
+/* Requests that end without an answer are not counted. */
+ATF_TC_WITHOUT_HEAD(ia_dropped);
+ATF_TC_BODY(ia_dropped, tc)
+{
+	struct tctx *t;
+
+	t = ia_new(0x81010164);
+	t_hold(NULL, NULL);
+	regular_command(t, 0);
+	regular_command(t, 1);
+	regular_command(t, 2);
+	t_ring(t, 0x7);
+	ATF_REQUIRE(t_held(2) != NULL);
+	finish(t, t_held(0), UFS_OUT_ABORTED, 0);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+
+	t_wr(t, 0x34, 0);
+	t_up(t);
+	t_wr(t, 0x4c, 0x81010164);
+	(void)t_irqs(t);
+	finish(t, t_held(1), UFS_OUT_RESPONSE, 0);
+	finish(t, t_held(2), UFS_OUT_OCS, 0x03);
+	check_ia(t, false, false);
+	ATF_CHECK_EQ(0, timer_msecs());
+}
+
+static void
+reset_counter(void *arg)
+{
+
+	t_wr(arg, 0x4c, 0x80010000);
+}
+
+static void
+disable_aggregation(void *arg)
+{
+
+	t_wr(arg, 0x4c, 0);
+}
+
+static void
+late_expiry(void *arg __unused)
+{
+
+	timer_fire_late();
+}
+
+/* Writes and expiries while another thread completes a request */
+ATF_TC_WITHOUT_HEAD(ia_during_completion);
+ATF_TC_BODY(ia_during_completion, tc)
+{
+	struct tctx *t;
+
+	t = ia_new(0x81010264);
+	t_hold(NULL, NULL);
+	regular_command(t, 0);
+	regular_command(t, 1);
+	regular_command(t, 2);
+	regular_command(t, 3);
+	regular_command(t, 4);
+	t_ring(t, 0x1f);
+	ATF_REQUIRE(t_held(4) != NULL);
+
+	finish(t, t_held(0), UFS_OUT_RESPONSE, 0);
+	ATF_CHECK_EQ(1, timer_starts());
+	t_on_map(reset_counter, t);
+	finish(t, t_held(1), UFS_OUT_RESPONSE, 0);
+	check_ia(t, false, true);
+	ATF_CHECK_EQ(4, timer_msecs());
+
+	t_on_map(late_expiry, NULL);
+	finish(t, t_held(2), UFS_OUT_RESPONSE, 0);
+	/* Once for the time and once for the count */
+	ATF_CHECK_EQ(1, t_rd(t, 0x20));
+	ATF_CHECK_EQ(2, t_irqs(t));
+	ATF_CHECK_EQ(0, timer_msecs());
+	t_wr(t, 0x20, 1);
+
+	t_wr(t, 0x4c, 0x80010000);
+	finish(t, t_held(3), UFS_OUT_RESPONSE, 0);
+	ATF_CHECK_EQ(4, timer_msecs());
+	t_on_map(disable_aggregation, t);
+	finish(t, t_held(4), UFS_OUT_RESPONSE, 0);
+	check_ia(t, false, true);
+	ATF_CHECK_EQ(0, timer_msecs());
+}
+
+ATF_TC_WITHOUT_HEAD(ia_no_timer);
+ATF_TC_BODY(ia_no_timer, tc)
+{
+	char message[128];
+	struct tctx *t;
+
+	/* One timer, whatever the guest does */
+	t = ia_new(0x81010664);
+	run_regular(t, 0);
+	t_wr(t, 0x34, 0);
+	timer_fail();
+	t_up(t);
+	t_wr(t, 0x4c, 0x81010664);
+	run_regular(t, 0);
+	ATF_CHECK_EQ(4, timer_msecs());
+
+	ATF_REQUIRE(freopen("stderr", "w+", stderr) != NULL);
+	ATF_CHECK_EQ(NULL, t_new(""));
+	rewind(stderr);
+	ATF_REQUIRE(fgets(message, sizeof(message), stderr) != NULL);
+	ATF_CHECK_MATCH("ufshci: .*timer", message);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, pci_identity);
@@ -2952,6 +3492,18 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, bus_error_late);
 	ATF_TP_ADD_TC(tp, reset_outstanding);
 	ATF_TP_ADD_TC(tp, reset_during_access);
+	ATF_TP_ADD_TC(tp, ia_count);
+	ATF_TP_ADD_TC(tp, ia_timer);
+	ATF_TP_ADD_TC(tp, ia_timer_rounding);
+	ATF_TP_ADD_TC(tp, ia_timer_only);
+	ATF_TP_ADD_TC(tp, ia_reset);
+	ATF_TP_ADD_TC(tp, ia_exceptions);
+	ATF_TP_ADD_TC(tp, ia_disabled);
+	ATF_TP_ADD_TC(tp, ia_write);
+	ATF_TP_ADD_TC(tp, ia_hce_reset);
+	ATF_TP_ADD_TC(tp, ia_dropped);
+	ATF_TP_ADD_TC(tp, ia_during_completion);
+	ATF_TP_ADD_TC(tp, ia_no_timer);
 
 	ATF_TP_ADD_TC(tp, prdt_4dw);
 	ATF_TP_ADD_TC(tp, prdt_2dw);

@@ -18,6 +18,7 @@
 
 #include <machine/atomic.h>
 
+#include <limits.h>
 #include <md5.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -28,6 +29,8 @@
 
 #include "config.h"
 #include "config_schema.h"
+#include "debug.h"
+#include "mevent.h"
 #include "pci_emul.h"
 #include "pci_ufshci.h"
 
@@ -70,6 +73,32 @@
 
 #define	UFSHCI_HCS_LISTS_READY	\
 	(UFSHCIM(UFSHCI_HCS_REG_UTRLRDY) | UFSHCIM(UFSHCI_HCS_REG_UTMRLRDY))
+
+/* The fields of UTRIACR, section 5.3.11.  Not in ufshci_reg.h. */
+#define	UFSHCI_UTRIACR_REG_IATOVAL_SHIFT	(0)
+#define	UFSHCI_UTRIACR_REG_IATOVAL_MASK		(0xFF)
+#define	UFSHCI_UTRIACR_REG_IACTH_SHIFT		(8)
+#define	UFSHCI_UTRIACR_REG_IACTH_MASK		(0x1F)
+#define	UFSHCI_UTRIACR_REG_CTR_SHIFT		(16)
+#define	UFSHCI_UTRIACR_REG_CTR_MASK		(0x1)
+#define	UFSHCI_UTRIACR_REG_IASB_SHIFT		(20)
+#define	UFSHCI_UTRIACR_REG_IASB_MASK		(0x1)
+#define	UFSHCI_UTRIACR_REG_IAPWEN_SHIFT		(24)
+#define	UFSHCI_UTRIACR_REG_IAPWEN_MASK		(0x1)
+#define	UFSHCI_UTRIACR_REG_IAEN_SHIFT		(31)
+#define	UFSHCI_UTRIACR_REG_IAEN_MASK		(0x1u)
+
+#define	UFSHCI_IATOVAL_USEC	40
+
+/* A disabled timer still expires in the kernel, so make that rare. */
+#define	UFSHCI_IA_IDLE_MSEC	INT_MAX
+
+/* What the aggregation timer waits for, section 5.3.11 */
+enum ufshci_ia_state {
+	UFSHCI_IA_RESET,	/* the first response */
+	UFSHCI_IA_WAITING,	/* the time in IATOVAL, unless it is off */
+	UFSHCI_IA_EXPIRED,	/* a reset by the guest */
+};
 
 /*
  * UIC attributes with their reset values.  They describe a link with 2 lanes
@@ -120,6 +149,9 @@ struct pci_ufshci_softc {
 	bool			bus_error;	/* until an HCE reset */
 	uint32_t		running;	/* slots whose task is in use */
 	uint32_t		stale;		/* running, dropped by reset */
+	struct mevent		*ia_timer;	/* on iff ufshci_ia_timing() */
+	enum ufshci_ia_state	ia_state;
+	uint8_t			ia_count;	/* UTRIACR.IASB is count > 0 */
 	/* Attribute values: local and peer */
 	uint32_t		uic_attr[nitems(ufshci_uic_attrs)][2];
 	/* One per slot, owned by the thread or layer that runs the slot */
@@ -187,6 +219,125 @@ ufshci_raise(struct pci_ufshci_softc *sc, uint32_t bits)
 	pci_ufshci_update_lintr(sc);
 }
 
+/*
+ * Interrupt aggregation, sections 5.3.11 and 7.2.3.  All of these functions
+ * but the timer callback are called with the lock held.
+ */
+
+static bool
+ufshci_ia_timing(const struct pci_ufshci_softc *sc)
+{
+
+	return (sc->ia_state == UFSHCI_IA_WAITING &&
+	    UFSHCIV(UFSHCI_UTRIACR_REG_IAEN, sc->regs.utriacr) != 0 &&
+	    UFSHCIV(UFSHCI_UTRIACR_REG_IATOVAL, sc->regs.utriacr) != 0);
+}
+
+/* True when the count is not below IACTH, unless IACTH is 0. */
+static bool
+ufshci_ia_reached(const struct pci_ufshci_softc *sc)
+{
+	uint32_t iacth;
+
+	iacth = UFSHCIV(UFSHCI_UTRIACR_REG_IACTH, sc->regs.utriacr);
+	return (UFSHCIV(UFSHCI_UTRIACR_REG_IAEN, sc->regs.utriacr) != 0 &&
+	    iacth != 0 && sc->ia_count >= iacth);
+}
+
+static void
+ufshci_ia_start_timer(struct pci_ufshci_softc *sc)
+{
+	uint32_t iatoval;
+
+	iatoval = UFSHCIV(UFSHCI_UTRIACR_REG_IATOVAL, sc->regs.utriacr);
+	mevent_timer_update(sc->ia_timer,
+	    howmany(iatoval * UFSHCI_IATOVAL_USEC, 1000));
+	mevent_enable(sc->ia_timer);
+}
+
+static void
+ufshci_ia_stop_timer(struct pci_ufshci_softc *sc)
+{
+
+	mevent_disable(sc->ia_timer);
+	mevent_timer_update(sc->ia_timer, UFSHCI_IA_IDLE_MSEC);
+}
+
+static void
+ufshci_ia_timeout(int fd __unused, enum ev_type type __unused, void *arg)
+{
+	struct pci_ufshci_softc *sc = arg;
+
+	pthread_mutex_lock(&sc->mtx);
+	/*
+	 * The timer may have been stopped after it expired.  If it was also
+	 * started again, the interrupt comes early.
+	 */
+	if (ufshci_ia_timing(sc)) {
+		ufshci_ia_stop_timer(sc);
+		sc->ia_state = UFSHCI_IA_EXPIRED;
+		ufshci_raise(sc, UFSHCIM(UFSHCI_IS_REG_UTRCS));
+	}
+	pthread_mutex_unlock(&sc->mtx);
+}
+
+/* Counts a completion.  Returns true when it is the one that reaches IACTH. */
+static bool
+ufshci_ia_complete(struct pci_ufshci_softc *sc, const struct ufs_task *t)
+{
+	const struct ufshci_upiu_header *resp = (const void *)t->resp;
+
+	if (UFSHCIV(UFSHCI_UTRIACR_REG_IAEN, sc->regs.utriacr) == 0 ||
+	    t->utrd.interrupt != 0)
+		return (false);
+	if (t->outcome == UFS_OUT_RESPONSE &&
+	    (resp->trans_type == UFSHCI_UPIU_TRANSACTION_CODE_NOP_IN ||
+	    resp->trans_type == UFSHCI_UPIU_TRANSACTION_CODE_QUERY_RESPONSE))
+		return (false);
+
+	if (sc->ia_state == UFSHCI_IA_RESET) {
+		sc->ia_state = UFSHCI_IA_WAITING;
+		if (ufshci_ia_timing(sc))
+			ufshci_ia_start_timer(sc);
+	}
+	/* The counter stops at IACTH. */
+	if (sc->ia_count >= UFSHCIV(UFSHCI_UTRIACR_REG_IACTH, sc->regs.utriacr))
+		return (false);
+	sc->ia_count++;
+	sc->regs.utriacr |= UFSHCIM(UFSHCI_UTRIACR_REG_IASB);
+	return (ufshci_ia_reached(sc));
+}
+
+static void
+pci_ufshci_write_utriacr(struct pci_ufshci_softc *sc, uint32_t value)
+{
+	const uint32_t params = UFSHCIM(UFSHCI_UTRIACR_REG_IACTH) |
+	    UFSHCIM(UFSHCI_UTRIACR_REG_IATOVAL);
+	uint32_t written;
+	bool reached, timing;
+
+	reached = ufshci_ia_reached(sc);
+	timing = ufshci_ia_timing(sc);
+
+	written = UFSHCIM(UFSHCI_UTRIACR_REG_IAEN);
+	if (UFSHCIV(UFSHCI_UTRIACR_REG_IAPWEN, value) != 0)
+		written |= params;
+	sc->regs.utriacr = (sc->regs.utriacr & ~written) | (value & written);
+	if (UFSHCIV(UFSHCI_UTRIACR_REG_CTR, value) != 0) {
+		sc->ia_state = UFSHCI_IA_RESET;
+		sc->ia_count = 0;
+		sc->regs.utriacr &= ~UFSHCIM(UFSHCI_UTRIACR_REG_IASB);
+	}
+
+	if (ufshci_ia_timing(sc)) {
+		if (!timing || (written & params) != 0)
+			ufshci_ia_start_timer(sc);
+	} else if (timing)
+		ufshci_ia_stop_timer(sc);
+	if (!reached && ufshci_ia_reached(sc))
+		ufshci_raise(sc, UFSHCIM(UFSHCI_IS_REG_UTRCS));
+}
+
 static void
 pci_ufshci_write_ie(struct pci_ufshci_softc *sc, uint32_t value)
 {
@@ -210,6 +361,10 @@ pci_ufshci_reset(struct pci_ufshci_softc *sc)
 {
 	size_t i;
 
+	if (ufshci_ia_timing(sc))
+		ufshci_ia_stop_timer(sc);
+	sc->ia_state = UFSHCI_IA_RESET;
+	sc->ia_count = 0;
 	memset(&sc->regs, 0, sizeof(sc->regs));
 	pci_ufshci_init_regs(sc);
 	sc->bus_error = false;
@@ -382,6 +537,7 @@ ufshci_task_done(struct pci_ufshci_softc *sc, struct ufs_task *t)
 	enum ufs_outcome outcome;
 	uint32_t bit;
 	void *resp;
+	bool ia_due;
 	uint8_t ocs;
 
 	outcome = t->outcome;
@@ -425,7 +581,9 @@ ufshci_task_done(struct pci_ufshci_softc *sc, struct ufs_task *t)
 		sc->regs.utrldbr &= ~bit;
 		sc->regs.utrlcnr |= bit;
 		/* Sections 5.3.1 and 7.2.3 */
-		if (t->utrd.interrupt != 0 || ocs != UFSHCI_UTR_OCS_SUCCESS)
+		ia_due = ufshci_ia_complete(sc, t);
+		if (t->utrd.interrupt != 0 || ocs != UFSHCI_UTR_OCS_SUCCESS ||
+		    ia_due)
 			ufshci_raise(sc, UFSHCIM(UFSHCI_IS_REG_UTRCS));
 	}
 	pthread_mutex_unlock(&sc->mtx);
@@ -737,6 +895,9 @@ pci_ufshci_reg_write(struct pci_ufshci_softc *sc, uint64_t offset,
 	case offsetof(struct ufshci_registers, hce):
 		pci_ufshci_write_hce(sc, value);
 		break;
+	case offsetof(struct ufshci_registers, utriacr):
+		pci_ufshci_write_utriacr(sc, value);
+		break;
 	case offsetof(struct ufshci_registers, utrlba):
 		sc->regs.utrlba = value & UFSHCI_LIST_BASE_MASK;
 		break;
@@ -891,12 +1052,22 @@ pci_ufshci_init(struct pci_devinst *pi, nvlist_t *nvl)
 		goto fail;
 
 	pci_ufshci_default_serial(pi, nvl);
+
+	sc->ia_timer = mevent_add_disabled(UFSHCI_IA_IDLE_MSEC, EVF_TIMER,
+	    ufshci_ia_timeout, sc);
+	if (sc->ia_timer == NULL) {
+		EPRINTLN("ufshci: cannot create the aggregation timer");
+		goto fail;
+	}
+
 	sc->dev = ufs_dev_create(sc, nvl);
 	if (sc->dev == NULL)
 		goto fail;
 	return (0);
 
 fail:
+	if (sc->ia_timer != NULL)
+		mevent_delete(sc->ia_timer);
 	pthread_mutex_destroy(&sc->mtx);
 	free(bounce);
 	free(sc);

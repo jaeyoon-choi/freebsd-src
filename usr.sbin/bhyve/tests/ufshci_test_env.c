@@ -64,6 +64,8 @@ static struct {
 	struct blockif_req *blk[T_MAX_BLK];
 	int		nblk;
 	struct mevent	timers[T_MAX_TIMERS];
+	int		timer_starts;
+	bool		timer_fail;
 	bool		hold;
 	void		(*hold_func)(void *);
 	void		*hold_arg;
@@ -457,34 +459,66 @@ blk_done(int i, int err, ssize_t resid)
 
 /* mevent.c, timers only */
 
-struct mevent *
-mevent_add(int msecs, enum ev_type type,
-    void (*func)(int, enum ev_type, void *), void *param)
+/* kqueue(2) runs a timer of 0 ms every 1 ms and refuses a negative time. */
+static int
+timer_validate(int msecs)
+{
+
+	ATF_REQUIRE_MSG(msecs >= 0, "a timer of %d ms", msecs);
+	return (MAX(msecs, 1));
+}
+
+static struct mevent *
+timer_add(int msecs, enum ev_type type,
+    void (*func)(int, enum ev_type, void *), void *param, bool enabled)
 {
 	struct mevent *evp;
 	int i;
 
 	ATF_REQUIRE(type == EVF_TIMER);
+	if (env.timer_fail || msecs < 0 || func == NULL)
+		return (NULL);
 	for (i = 0; i < T_MAX_TIMERS; i++) {
 		evp = &env.timers[i];
 		if (evp->used)
 			continue;
 		evp->func = func;
 		evp->param = param;
-		evp->msecs = msecs;
+		evp->msecs = timer_validate(msecs);
 		evp->used = true;
-		evp->enabled = true;
+		evp->enabled = enabled;
+		if (enabled)
+			env.timer_starts++;
 		return (evp);
 	}
 	ATF_REQUIRE_MSG(false, "out of fake timers");
 	return (NULL);
 }
 
+struct mevent *
+mevent_add(int msecs, enum ev_type type,
+    void (*func)(int, enum ev_type, void *), void *param)
+{
+
+	return (timer_add(msecs, type, func, param, true));
+}
+
+struct mevent *
+mevent_add_disabled(int msecs, enum ev_type type,
+    void (*func)(int, enum ev_type, void *), void *param)
+{
+
+	return (timer_add(msecs, type, func, param, false));
+}
+
 int
 mevent_timer_update(struct mevent *evp, int msecs)
 {
 
-	evp->msecs = msecs;
+	ATF_REQUIRE(evp->used);
+	evp->msecs = timer_validate(msecs);
+	if (evp->enabled)
+		env.timer_starts++;
 	return (0);
 }
 
@@ -492,6 +526,9 @@ int
 mevent_enable(struct mevent *evp)
 {
 
+	ATF_REQUIRE(evp->used);
+	if (!evp->enabled)
+		env.timer_starts++;
 	evp->enabled = true;
 	return (0);
 }
@@ -500,6 +537,7 @@ int
 mevent_disable(struct mevent *evp)
 {
 
+	ATF_REQUIRE(evp->used);
 	evp->enabled = false;
 	return (0);
 }
@@ -508,31 +546,44 @@ int
 mevent_delete(struct mevent *evp)
 {
 
+	ATF_REQUIRE(evp->used);
 	evp->used = false;
 	return (0);
 }
 
+/* Returns the first timer, or the first one that runs. */
 static struct mevent *
-timer_armed(void)
+timer_find(bool armed)
 {
 	struct mevent *evp;
 	int i;
 
 	for (i = 0; i < T_MAX_TIMERS; i++) {
 		evp = &env.timers[i];
-		if (evp->used && evp->enabled && evp->msecs > 0)
+		if (evp->used && (evp->enabled || !armed))
 			return (evp);
 	}
 	return (NULL);
 }
 
+/* The callback gets the time in place of a descriptor, as in mevent.c. */
 void
 timer_fire(void)
 {
 	struct mevent *evp;
 
-	evp = timer_armed();
+	evp = timer_find(true);
 	ATF_REQUIRE_MSG(evp != NULL, "no timer is armed");
+	evp->func(evp->msecs, EVF_TIMER, evp->param);
+}
+
+void
+timer_fire_late(void)
+{
+	struct mevent *evp;
+
+	evp = timer_find(false);
+	ATF_REQUIRE_MSG(evp != NULL, "there is no timer");
 	evp->func(evp->msecs, EVF_TIMER, evp->param);
 }
 
@@ -541,8 +592,35 @@ timer_msecs(void)
 {
 	struct mevent *evp;
 
-	evp = timer_armed();
+	evp = timer_find(true);
 	return (evp != NULL ? evp->msecs : 0);
+}
+
+int
+timer_period(void)
+{
+	struct mevent *evp;
+
+	evp = timer_find(false);
+	ATF_REQUIRE_MSG(evp != NULL, "there is no timer");
+	return (evp->msecs);
+}
+
+int
+timer_starts(void)
+{
+	int n;
+
+	n = env.timer_starts;
+	env.timer_starts = 0;
+	return (n);
+}
+
+void
+timer_fail(void)
+{
+
+	env.timer_fail = true;
 }
 
 /* pci_ufshci_dev.c, by means of the linker's --wrap */

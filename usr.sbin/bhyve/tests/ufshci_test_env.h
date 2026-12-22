@@ -82,5 +82,10 @@ struct blockif_req *blk_req(int i);
 void	blk_done(int i, int err, ssize_t resid);	/* runs the callback */
 void	timer_fire(void);		/* runs the armed mevent timer */
 int	timer_msecs(void);		/* 0 when no timer is armed */
+/* An expiry that was due before the timer was stopped or started again */
+void	timer_fire_late(void);
+int	timer_starts(void);			/* starts since the last call */
+int	timer_period(void);			/* also of a stopped timer */
+void	timer_fail(void);			/* no timer can be created */
 
 #endif /* _UFSHCI_TEST_ENV_H_ */
