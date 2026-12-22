@@ -18,12 +18,15 @@
 
 #include <machine/atomic.h>
 
+#include <md5.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <vmmapi.h>
 
+#include "config.h"
 #include "config_schema.h"
 #include "pci_emul.h"
 #include "pci_ufshci.h"
@@ -652,6 +655,29 @@ pci_ufshci_read(struct pci_devinst *pi, int baridx, uint64_t offset, int size)
 	return (0);
 }
 
+/* Without "ser" the serial number depends on the VM and the PCI location. */
+static void
+pci_ufshci_default_serial(struct pci_devinst *pi, nvlist_t *nvl)
+{
+	MD5_CTX ctx;
+	uint8_t digest[MD5_DIGEST_LENGTH];
+	char buf[32];
+	const char *name;
+
+	if (get_config_value_node(nvl, "ser") != NULL)
+		return;
+	name = get_config_value("name");
+	snprintf(buf, sizeof(buf), "%d:%d:%d", pi->pi_bus, pi->pi_slot,
+	    pi->pi_func);
+	MD5Init(&ctx);
+	MD5Update(&ctx, name, strlen(name));
+	MD5Update(&ctx, buf, strlen(buf));
+	MD5Final(digest, &ctx);
+	snprintf(buf, sizeof(buf), "BHYVE-%02X%02X-%02X%02X-%02X%02X",
+	    digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]);
+	set_config_value_node(nvl, "ser", buf);
+}
+
 static int
 pci_ufshci_init(struct pci_devinst *pi, nvlist_t *nvl)
 {
@@ -681,6 +707,7 @@ pci_ufshci_init(struct pci_devinst *pi, nvlist_t *nvl)
 	    pci_emul_add_msicap(pi, 1) != 0)
 		goto fail;
 
+	pci_ufshci_default_serial(pi, nvl);
 	sc->dev = ufs_dev_create(sc, nvl);
 	if (sc->dev == NULL)
 		goto fail;

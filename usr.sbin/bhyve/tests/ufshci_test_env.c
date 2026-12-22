@@ -69,6 +69,7 @@ static struct {
 	void		*hold_arg;
 	struct ufs_task	*held[T_SLOTS];
 	int		nheld;
+	struct ufs_dev	*dev;
 	void		(*map_func)(void *);
 	void		*map_arg;
 } env = {
@@ -553,6 +554,7 @@ void
 __wrap_ufs_dev_submit(struct ufs_dev *dev, struct ufs_task *task)
 {
 
+	env.dev = dev;
 	if (!env.hold) {
 		__real_ufs_dev_submit(dev, task);
 		return;
@@ -577,6 +579,13 @@ t_held(int i)
 {
 
 	return (i >= 0 && i < env.nheld ? env.held[i] : NULL);
+}
+
+struct ufs_dev *
+t_dev(void)
+{
+
+	return (env.dev);
 }
 
 /* The guest side */

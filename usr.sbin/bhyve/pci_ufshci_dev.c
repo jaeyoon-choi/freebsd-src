@@ -10,35 +10,74 @@
 #include <sys/param.h>
 #include <sys/endian.h>
 
+#include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <cam/scsi/scsi_all.h>
 
+#include "config.h"
+#include "debug.h"
 #include "pci_ufshci.h"
 
 /* Basic Header Status of a REJECT UPIU, UFS 2.2 section 10.7.10.1 */
 #define	UFS_REJECT_STATUS_OFFSET	12
 #define	UFS_REJECT_INVALID_TYPE		0x01
 
-struct ufs_dev {
-	struct pci_ufshci_softc	*sc;
-};
-
 struct ufs_dev *
-ufs_dev_create(struct pci_ufshci_softc *sc, nvlist_t *nvl __unused)
+ufs_dev_create(struct pci_ufshci_softc *sc, nvlist_t *nvl)
 {
 	struct ufs_dev *dev;
 
 	dev = calloc(1, sizeof(*dev));
-	if (dev != NULL)
-		dev->sc = sc;
+	if (dev == NULL)
+		return (NULL);
+	dev->sc = sc;
+	if (strlcpy(dev->serial, get_config_value_node(nvl, "ser"),
+	    sizeof(dev->serial)) >= sizeof(dev->serial)) {
+		EPRINTLN("ufshci: ser is longer than %d characters",
+		    UFS_SERIAL_LEN);
+		free(dev);
+		errno = EINVAL;
+		return (NULL);
+	}
+	pthread_mutex_init(&dev->mtx, NULL);
+	ufs_query_init(dev);
 	return (dev);
 }
 
-/* Starts a response UPIU that has no data segment. */
-static void *
+const struct ufs_lu_info *
+ufs_dev_lu_info(struct ufs_dev *dev, int lun)
+{
+
+	if (lun < 0 || lun >= UFS_MAX_LU)
+		return (NULL);
+	return (&dev->lus[lun]);
+}
+
+uint8_t
+ufs_dev_power_mode(struct ufs_dev *dev)
+{
+	uint8_t mode;
+
+	pthread_mutex_lock(&dev->mtx);
+	mode = dev->attrs[UFSHCI_ATTR_B_CURRENT_POWER_MODE];
+	pthread_mutex_unlock(&dev->mtx);
+	return (mode);
+}
+
+void
+ufs_dev_set_power_mode(struct ufs_dev *dev, uint8_t mode)
+{
+
+	pthread_mutex_lock(&dev->mtx);
+	dev->attrs[UFSHCI_ATTR_B_CURRENT_POWER_MODE] = mode;
+	pthread_mutex_unlock(&dev->mtx);
+}
+
+void *
 ufs_dev_response(struct ufs_task *t, uint8_t type)
 {
 	const struct ufshci_upiu_header *req = (const void *)t->req;
@@ -50,19 +89,6 @@ ufs_dev_response(struct ufs_task *t, uint8_t type)
 	t->resp_len = UFS_UPIU_SIZE;
 	t->outcome = UFS_OUT_RESPONSE;
 	return (resp);
-}
-
-/* No query is supported yet. */
-void
-ufs_query_exec(struct ufs_dev *dev __unused, struct ufs_task *t)
-{
-	const struct ufshci_query_request_upiu *req = (const void *)t->req;
-	struct ufshci_query_response_upiu *resp;
-
-	resp = ufs_dev_response(t, UFSHCI_UPIU_TRANSACTION_CODE_QUERY_RESPONSE);
-	resp->header.ext_iid_or_function = req->header.ext_iid_or_function;
-	resp->header.response = UFSHCI_QUERY_RESP_CODE_GENERAL_FAILURE;
-	resp->opcode = req->opcode;
 }
 
 /* The answer to an invalid Transaction Type, UFS 2.2 section 10.7.10 */

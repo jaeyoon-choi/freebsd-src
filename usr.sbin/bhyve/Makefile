@@ -50,6 +50,7 @@ SRCS=	\
 	pci_uart.c		\
 	pci_ufshci.c		\
 	pci_ufshci_dev.c	\
+	pci_ufshci_query.c	\
 	pci_virtio_9p.c		\
 	pci_virtio_block.c	\
 	pci_virtio_console.c	\

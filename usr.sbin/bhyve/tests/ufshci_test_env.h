@@ -71,6 +71,7 @@ int	t_map_order(struct tctx *, int slots[], int max);
  */
 void	t_hold(void (*func)(void *), void *arg);
 struct ufs_task *t_held(int i);	/* i-th held task, NULL past the last one */
+struct ufs_dev *t_dev(void);	/* device layer of the last request */
 /* func runs once, when the model next maps guest memory. */
 void	t_on_map(void (*func)(void *), void *arg);
 int	tm_service(struct tctx *, int slot);	/* -1 before the answer */
