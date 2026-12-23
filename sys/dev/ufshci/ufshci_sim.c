@@ -334,6 +334,12 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	req->data_direction = data_direction;
 	req->is_admin = false;
 
+	/* CAM_TIME_DEFAULT leaves the choice to the driver. */
+	if (ccb->ccb_h.timeout == CAM_TIME_INFINITY)
+		req->timeout = SBT_MAX;
+	else if (ccb->ccb_h.timeout != CAM_TIME_DEFAULT)
+		req->timeout = mstosbt(ccb->ccb_h.timeout);
+
 	upiu = (struct ufshci_cmd_command_upiu *)&req->request_upiu;
 	memset(upiu, 0, req->request_size);
 	upiu->header.trans_type = UFSHCI_UPIU_TRANSACTION_CODE_COMMAND;
@@ -719,7 +725,7 @@ ufshci_sim_send_ssu(struct ufshci_controller *ctrlr, bool start,
 	    /*load_eject*/ 0,
 	    /*immediate*/ immed ? 1 : 0,
 	    /*power_condition*/ power_condition, SSD_MIN_SIZE,
-	    ctrlr->device_init_timeout_in_ms);
+	    /*timeout*/ ctrlr->timeout_period * 1000);
 
 	ccb->ccb_h.flags |= CAM_DIR_NONE | CAM_DEV_QFRZDIS;
 

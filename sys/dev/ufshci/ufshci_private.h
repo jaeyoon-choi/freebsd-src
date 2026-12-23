@@ -78,6 +78,7 @@ struct ufshci_request {
 	void *cb_arg;
 	bool is_admin;
 	int32_t retries;
+	sbintime_t timeout; /* 0: timeout_period, SBT_MAX: no limit */
 	bool payload_valid;
 	bool spare[2]; /* Future use */
 	STAILQ_ENTRY(ufshci_request) stailq;
@@ -455,7 +456,7 @@ struct ufshci_controller {
 	/* Timeout value on UIC command */
 	uint32_t uic_cmd_timeout_in_ms;
 
-	/* UTMR/UTR queue timeout period in seconds */
+	/* Time limit in seconds of a request that does not set its own */
 	uint32_t timeout_period;
 
 	/* UTMR/UTR queue retry count */
