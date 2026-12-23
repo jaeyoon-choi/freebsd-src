@@ -460,6 +460,25 @@ ufshci_req_queue_shares_tags(struct ufshci_hw_queue *hwq)
 	    hwq->id != UFSHCI_MCQ_ADMIN_Q);
 }
 
+/* Whether no request is with the controller. Held I/O does not count. */
+bool
+ufshci_req_queue_is_idle(struct ufshci_req_queue *req_queue)
+{
+	struct ufshci_hw_queue *hwq;
+	uint32_t qid;
+	bool idle = true;
+
+	for (qid = 0; qid < req_queue->num_q && idle; qid++) {
+		hwq = req_queue->qops.get_hw_queue(req_queue, qid);
+
+		mtx_lock(&hwq->qlock);
+		idle = TAILQ_EMPTY(&hwq->outstanding_tr);
+		mtx_unlock(&hwq->qlock);
+	}
+
+	return (idle);
+}
+
 static void
 ufshci_req_queue_fail_hwq(struct ufshci_hw_queue *hwq)
 {
