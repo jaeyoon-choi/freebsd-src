@@ -158,9 +158,8 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	struct ufshci_cmd_command_upiu *upiu;
 	uint8_t *cdb;
 	uint32_t payload_len;
-	bool is_write;
 	struct ufshci_controller *ctrlr;
-	uint8_t data_direction;
+	uint8_t data_direction, flags;
 	int error;
 
 	/* UFS device cannot process these commands */
@@ -176,7 +175,6 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	payload = csio->data_ptr;
 
 	payload_len = csio->dxfer_len;
-	is_write = csio->ccb_h.flags & CAM_DIR_OUT;
 
 	if (csio->ccb_h.flags & CAM_CDB_POINTER)
 		cdb = csio->cdb_io.cdb_ptr;
@@ -208,12 +206,19 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	switch (ccb->ccb_h.flags & CAM_DIR_MASK) {
 	case CAM_DIR_IN:
 		data_direction = UFSHCI_DATA_DIRECTION_FROM_TGT_TO_SYS;
+		flags = UFSHCI_OPERATIONAL_FLAG_R;
 		break;
 	case CAM_DIR_OUT:
 		data_direction = UFSHCI_DATA_DIRECTION_FROM_SYS_TO_TGT;
+		flags = UFSHCI_OPERATIONAL_FLAG_W;
+		break;
+	case CAM_DIR_NONE:
+		data_direction = UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER;
+		flags = 0;
 		break;
 	default:
 		data_direction = UFSHCI_DATA_DIRECTION_NO_DATA_TRANSFER;
+		flags = UFSHCI_OPERATIONAL_FLAG_R;
 	}
 	req->data_direction = data_direction;
 	req->is_admin = false;
@@ -221,8 +226,7 @@ ufshchi_sim_scsiio(struct cam_sim *sim, union ccb *ccb)
 	upiu = (struct ufshci_cmd_command_upiu *)&req->request_upiu;
 	memset(upiu, 0, req->request_size);
 	upiu->header.trans_type = UFSHCI_UPIU_TRANSACTION_CODE_COMMAND;
-	upiu->header.operational_flags = is_write ? UFSHCI_OPERATIONAL_FLAG_W :
-						    UFSHCI_OPERATIONAL_FLAG_R;
+	upiu->header.operational_flags = flags;
 	upiu->header.lun = ufshci_sim_translate_scsi_to_ufs_lun(
 	    csio->ccb_h.target_lun);
 	upiu->header.cmd_set_type = UFSHCI_COMMAND_SET_TYPE_SCSI;
