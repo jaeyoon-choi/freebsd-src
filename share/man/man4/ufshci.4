@@ -82,14 +82,11 @@ loader.conf(5):
 .Pp
 .Dl Va hw.ufshci.retry_count=X
 .Pp
+The driver uses MSI-X if possible, then MSI, and then legacy INTx interrupts.
 To force the driver to use legacy INTx interrupts, set the following tunable
 value in loader.conf(5):
 .Pp
 .Dl Va hw.ufshci.force_intx=1
-.Pp
-.Sy Note:
-until MCQ support is available the driver always uses legacy INTx,
-so this value effectively remains 1.
 .Sh SYSCTL VARIABLES
 The following controller-level
 .Xr sysctl 8

@@ -359,7 +359,13 @@ struct ufshci_controller {
 	int resource_id;
 	struct resource *resource;
 
-	/* Currently, there is no UFSHCI that supports MSI, MSI-X.  */
+	/* BARs of the MSI-X table and PBA, NULL when not mapped separately */
+	int msix_table_resource_id;
+	struct resource *msix_table_resource;
+	int msix_pba_resource_id;
+	struct resource *msix_pba_resource;
+
+	/* Number of allocated MSI or MSI-X vectors */
 	int msi_count;
 
 	/* Fields for tracking progress during controller initialization. */

@@ -26,7 +26,8 @@ static int ufshci_pci_detach(device_t);
 static int ufshci_pci_suspend(device_t);
 static int ufshci_pci_resume(device_t);
 
-static int ufshci_pci_setup_interrupts(struct ufshci_controller *ctrlr);
+static int ufshci_pci_setup_interrupts(struct ufshci_controller *ctrlr,
+    bool force_intx);
 
 static device_method_t ufshci_pci_methods[] = {
 	/* Device interface */
@@ -91,17 +92,107 @@ ufshci_pci_probe(device_t device)
 	return (ENXIO);
 }
 
+/*
+ * Allocate the BARs of the MSI-X table and PBA that are not BAR 0. The
+ * caller releases them on failure.
+ */
 static int
-ufshci_pci_allocate_bar(struct ufshci_controller *ctrlr)
+ufshci_pci_allocate_msix_bars(struct ufshci_controller *ctrlr)
 {
-	ctrlr->resource_id = PCIR_BAR(0);
+	device_t dev = ctrlr->dev;
 
+	ctrlr->msix_table_resource_id = pci_msix_table_bar(dev);
+	ctrlr->msix_pba_resource_id = pci_msix_pba_bar(dev);
+
+	if (ctrlr->msix_table_resource_id != ctrlr->resource_id) {
+		ctrlr->msix_table_resource = bus_alloc_resource_any(dev,
+		    SYS_RES_MEMORY, &ctrlr->msix_table_resource_id, 0);
+		if (ctrlr->msix_table_resource == NULL)
+			return (ENOMEM);
+	}
+
+	if (ctrlr->msix_pba_resource_id != ctrlr->resource_id &&
+	    ctrlr->msix_pba_resource_id != ctrlr->msix_table_resource_id) {
+		ctrlr->msix_pba_resource = bus_alloc_resource_any(dev,
+		    SYS_RES_MEMORY, &ctrlr->msix_pba_resource_id, 0);
+		if (ctrlr->msix_pba_resource == NULL)
+			return (ENOMEM);
+	}
+
+	return (0);
+}
+
+static int
+ufshci_pci_activate_msix_bars(struct ufshci_controller *ctrlr)
+{
+	int error;
+
+	if (ctrlr->msix_table_resource != NULL) {
+		error = bus_activate_resource(ctrlr->dev,
+		    ctrlr->msix_table_resource);
+		if (error != 0)
+			return (error);
+	}
+
+	if (ctrlr->msix_pba_resource != NULL) {
+		error = bus_activate_resource(ctrlr->dev,
+		    ctrlr->msix_pba_resource);
+		if (error != 0)
+			return (error);
+	}
+
+	return (0);
+}
+
+static void
+ufshci_pci_release_msix_bars(struct ufshci_controller *ctrlr)
+{
+	if (ctrlr->msix_pba_resource != NULL) {
+		bus_release_resource(ctrlr->dev, SYS_RES_MEMORY,
+		    ctrlr->msix_pba_resource_id, ctrlr->msix_pba_resource);
+		ctrlr->msix_pba_resource = NULL;
+	}
+
+	if (ctrlr->msix_table_resource != NULL) {
+		bus_release_resource(ctrlr->dev, SYS_RES_MEMORY,
+		    ctrlr->msix_table_resource_id, ctrlr->msix_table_resource);
+		ctrlr->msix_table_resource = NULL;
+	}
+}
+
+static int
+ufshci_pci_allocate_bars(struct ufshci_controller *ctrlr, bool force_intx)
+{
+	int error, msix_error = 0;
+
+	/*
+	 * Activating one BAR enables memory decoding for all of them. Give
+	 * each BAR its address first, so RF_ACTIVE is not used here.
+	 */
+	ctrlr->resource_id = PCIR_BAR(0);
 	ctrlr->resource = bus_alloc_resource_any(ctrlr->dev, SYS_RES_MEMORY,
-	    &ctrlr->resource_id, RF_ACTIVE);
+	    &ctrlr->resource_id, 0);
 
 	if (ctrlr->resource == NULL) {
 		ufshci_printf(ctrlr, "unable to allocate pci resource\n");
 		return (ENOMEM);
+	}
+
+	if (!force_intx && pci_msix_count(ctrlr->dev) > 0)
+		msix_error = ufshci_pci_allocate_msix_bars(ctrlr);
+
+	error = bus_activate_resource(ctrlr->dev, ctrlr->resource);
+	if (error != 0) {
+		ufshci_printf(ctrlr, "unable to activate pci resource\n");
+		return (error);
+	}
+
+	if (msix_error == 0)
+		msix_error = ufshci_pci_activate_msix_bars(ctrlr);
+	if (msix_error != 0) {
+		/* pci_alloc_msix() now fails, and the driver tries MSI. */
+		ufshci_printf(ctrlr, "unable to map the MSI-X BARs\n");
+		ufshci_pci_release_msix_bars(ctrlr);
 	}
 
 	ctrlr->bus_tag = rman_get_bustag(ctrlr->resource);
@@ -111,28 +202,43 @@ ufshci_pci_allocate_bar(struct ufshci_controller *ctrlr)
 	return (0);
 }
 
+static void
+ufshci_pci_release_msi(struct ufshci_controller *ctrlr)
+{
+	if (ctrlr->msi_count > 0) {
+		pci_release_msi(ctrlr->dev);
+		ctrlr->msi_count = 0;
+	}
+
+	/* pci(4) can access the MSI-X table until the vector is gone. */
+	ufshci_pci_release_msix_bars(ctrlr);
+}
+
 static int
 ufshci_pci_attach(device_t dev)
 {
 	struct ufshci_controller *ctrlr = device_get_softc(dev);
+	int force_intx = 0;
 	int status;
 
+	TUNABLE_INT_FETCH("hw.ufshci.force_intx", &force_intx);
+
 	ctrlr->dev = dev;
-	status = ufshci_pci_allocate_bar(ctrlr);
+	status = ufshci_pci_allocate_bars(ctrlr, force_intx != 0);
 	if (status != 0)
 		goto bad;
 	pci_enable_busmaster(dev);
-	status = ufshci_pci_setup_interrupts(ctrlr);
+	status = ufshci_pci_setup_interrupts(ctrlr, force_intx != 0);
 	if (status != 0)
 		goto bad;
 
-	return (ufshci_attach(dev));
-bad:
-	if (ctrlr->resource != NULL) {
-		bus_release_resource(dev, SYS_RES_MEMORY, ctrlr->resource_id,
-		    ctrlr->resource);
-	}
+	/* When this fails, it has released the interrupt and BAR 0. */
+	status = ufshci_attach(dev);
+	if (status != 0)
+		ufshci_pci_release_msi(ctrlr);
 
+	return (status);
+bad:
 	if (ctrlr->tag)
 		bus_teardown_intr(dev, ctrlr->res, ctrlr->tag);
 
@@ -140,8 +246,12 @@ bad:
 		bus_release_resource(dev, SYS_RES_IRQ, rman_get_rid(ctrlr->res),
 		    ctrlr->res);
 
-	if (ctrlr->msi_count > 0)
-		pci_release_msi(dev);
+	ufshci_pci_release_msi(ctrlr);
+
+	if (ctrlr->resource != NULL) {
+		bus_release_resource(dev, SYS_RES_MEMORY, ctrlr->resource_id,
+		    ctrlr->resource);
+	}
 
 	return (status);
 }
@@ -153,8 +263,7 @@ ufshci_pci_detach(device_t dev)
 	int error;
 
 	error = ufshci_detach(dev);
-	if (ctrlr->msi_count > 0)
-		pci_release_msi(dev);
+	ufshci_pci_release_msi(ctrlr);
 	pci_disable_busmaster(dev);
 	return (error);
 }
@@ -185,13 +294,11 @@ ufshci_pci_setup_shared(struct ufshci_controller *ctrlr, int rid)
 }
 
 static int
-ufshci_pci_setup_interrupts(struct ufshci_controller *ctrlr)
+ufshci_pci_setup_interrupts(struct ufshci_controller *ctrlr, bool force_intx)
 {
 	device_t dev = ctrlr->dev;
-	int force_intx = 0;
 	int num_io_queues, per_cpu_io_queues, min_cpus_per_ioq;
 
-	TUNABLE_INT_FETCH("hw.ufshci.force_intx", &force_intx);
 	if (force_intx)
 		goto intx;
 
@@ -234,6 +341,7 @@ ufshci_pci_setup_interrupts(struct ufshci_controller *ctrlr)
 	if (pci_alloc_msix(dev, &ctrlr->msi_count) != 0) {
 		ufshci_printf(ctrlr, "unable to allocate MSI-X\n");
 		ctrlr->msi_count = 0;
+		ufshci_pci_release_msix_bars(ctrlr);
 		goto msi;
 	}
 	return (ufshci_pci_setup_shared(ctrlr, 1));
