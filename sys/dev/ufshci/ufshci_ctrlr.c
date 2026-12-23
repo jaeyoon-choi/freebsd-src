@@ -350,11 +350,40 @@ ufshci_ctrlr_hw_reset(struct ufshci_controller *ctrlr)
 	return (error);
 }
 
+/*
+ * Let the running requests finish. The caller holds new I/O. A request that is
+ * stuck stays behind when the time is over.
+ */
+static void
+ufshci_ctrlr_drain(struct ufshci_controller *ctrlr)
+{
+	int timeout = ticks + MSEC_2_TICKS(UFSHCI_DRAIN_TIMEOUT_MS);
+	sbintime_t delta_t = SBT_1US;
+
+	while (!ufshci_req_queue_is_idle(&ctrlr->transfer_req_queue) ||
+	    !ufshci_req_queue_is_idle(&ctrlr->task_mgmt_req_queue)) {
+		if (timeout - ticks < 0) {
+			/* An interrupt may have been missed. */
+			ufshci_req_queue_process_completions(
+			    &ctrlr->task_mgmt_req_queue);
+			ufshci_req_queue_process_completions(
+			    &ctrlr->transfer_req_queue);
+			break;
+		}
+		pause_sbt("ufshci_drain", delta_t, 0, C_PREL(1));
+		delta_t = min(SBT_1MS, delta_t * 3 / 2);
+	}
+}
+
 static void
 ufshci_ctrlr_reset_task(void *arg, int pending)
 {
 	struct ufshci_controller *ctrlr = arg;
 	int error;
+
+	/* An earlier reset may have let I/O go after this one was asked for. */
+	ctrlr->io_ready = false;
+	ufshci_ctrlr_drain(ctrlr);
 
 	/* A failed controller must not be re-enabled. */
 	if (ctrlr->is_failed)
@@ -363,6 +392,12 @@ ufshci_ctrlr_reset_task(void *arg, int pending)
 	/* Release resources */
 	ufshci_utmr_req_queue_disable(ctrlr);
 	ufshci_utr_req_queue_disable(ctrlr);
+
+	/*
+	 * An abort that failed during the wait has asked for another reset.
+	 * This one did not start yet, so it serves both.
+	 */
+	taskqueue_cancel(ctrlr->taskqueue, &ctrlr->reset_task, NULL);
 
 	error = ufshci_ctrlr_hw_reset(ctrlr);
 	if (error)

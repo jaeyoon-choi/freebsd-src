@@ -50,6 +50,9 @@ MALLOC_DECLARE(M_UFSHCI);
 /* A device that is still powering on does not answer the first one. */
 #define UFSHCI_MAX_LINK_STARTUP_ATTEMPTS (3)
 
+/* How long a reset waits for the running requests */
+#define UFSHCI_DRAIN_TIMEOUT_MS	      (500) /* in milliseconds */
+
 #define UFSHCI_UTR_ENTRIES	      (32)
 #define UFSHCI_UTRM_ENTRIES	      (8)
 
@@ -424,8 +427,9 @@ struct ufshci_controller {
 	uint32_t is_failed;
 	/*
 	 * The bring-up finished, so I/O may go to the device. Cleared when
-	 * a reset is requested. Read under qlock, written without it, so a
-	 * stale read costs at most one doorbell that the disable path claims.
+	 * a reset is requested and again when it starts. Read under qlock,
+	 * written without it, so a stale read costs at most one doorbell that
+	 * the disable path claims.
 	 */
 	bool io_ready;
 
@@ -534,6 +538,7 @@ void ufshci_req_queue_stop_watchdog(struct ufshci_req_queue *req_queue);
 void ufshci_req_queue_complete_aborted_hwq(struct ufshci_hw_queue *hwq);
 void ufshci_req_queue_resume(struct ufshci_req_queue *req_queue);
 void ufshci_req_queue_submit_queued(struct ufshci_hw_queue *hwq);
+bool ufshci_req_queue_is_idle(struct ufshci_req_queue *req_queue);
 void ufshci_req_queue_fail(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
 int ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,

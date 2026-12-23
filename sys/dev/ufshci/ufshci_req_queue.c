@@ -299,6 +299,20 @@ ufshci_req_queue_complete_aborted_hwq(struct ufshci_hw_queue *hwq)
 	mtx_unlock(&hwq->qlock);
 }
 
+/* Whether no request is with the controller. Held I/O does not count. */
+bool
+ufshci_req_queue_is_idle(struct ufshci_req_queue *req_queue)
+{
+	struct ufshci_hw_queue *hwq = req_queue->qops.get_hw_queue(req_queue);
+	bool idle;
+
+	mtx_lock(&hwq->qlock);
+	idle = TAILQ_EMPTY(&hwq->outstanding_tr);
+	mtx_unlock(&hwq->qlock);
+
+	return (idle);
+}
+
 void
 ufshci_req_queue_fail(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue)
