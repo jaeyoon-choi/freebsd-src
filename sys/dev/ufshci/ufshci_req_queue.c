@@ -974,6 +974,9 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 		memcpy(tr->ucd, &req->request_upiu, request_len);
 		memset((uint8_t *)tr->ucd + response_off, 0, response_len);
 
+		/* Without a payload, no mapping sets the count. */
+		tr->prdt_entry_cnt = 0;
+
 		/*
 		 * Prepare PRDT. If the payload could not be mapped, the
 		 * tracker has already been completed and released by the
