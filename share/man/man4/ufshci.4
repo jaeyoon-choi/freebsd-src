@@ -107,6 +107,7 @@ command, set the following tunable value in loader.conf(5):
 .Pp
 .Dl Va hw.ufshci.enable_aborts=0
 .Pp
+The driver uses MSI-X if possible, then MSI, and then legacy INTx interrupts.
 To force the driver to use legacy INTx interrupts, set the following tunable
 value in loader.conf(5):
 .Pp
