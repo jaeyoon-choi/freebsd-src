@@ -782,47 +782,42 @@ ufshci_req_queue_timeout(void *arg)
 		 * see if anything could have timed out. If not, then skip
 		 * everything else.
 		 */
-		fast = false;
+		fast = true;
 		mtx_lock(&hwq->qlock);
 		now = getsbinuptime();
 		TAILQ_FOREACH(tr, &hwq->outstanding_tr, tailq) {
-			/*
-			 * If the first real transaction is not in timeout, then
-			 * we're done. Otherwise, we try recovery.
-			 */
 			idle = false;
-			if (now <= tr->deadline)
-				fast = true;
-			break;
+			if (now > tr->deadline) {
+				fast = false;
+				break;
+			}
 		}
 		mtx_unlock(&hwq->qlock);
-		if (idle || fast)
+		if (fast)
 			break;
 
 		/*
-		 * There's a stale transaction at the start of the queue whose
-		 * deadline has passed. Poll the competions as a last-ditch
-		 * effort in case an interrupt has been missed.
+		 * There's a stale transaction in the queue whose deadline has
+		 * passed. Poll the completions as a last-ditch effort in case
+		 * an interrupt has been missed.
 		 */
 		hwq->req_queue->qops.process_cpl(hwq->req_queue);
 
 		/*
-		 * Now that we've run the ISR, re-rheck to see if there's any
+		 * Now that we've run the ISR, recheck to see if there's any
 		 * timed out commands and abort them or reset the card if so.
 		 */
 		mtx_lock(&hwq->qlock);
 		idle = true;
 		TAILQ_FOREACH(tr, &hwq->outstanding_tr, tailq) {
 			/*
-			 * If we know this tracker hasn't timed out, we also
-			 * know all subsequent ones haven't timed out. The tr
-			 * queue is in submission order and all normal commands
-			 * in a queue have the same timeout (or the timeout was
-			 * changed by the user, but we eventually timeout then).
+			 * Each request has its own limit. One that was
+			 * submitted later can have timed out even if this one
+			 * has not.
 			 */
 			idle = false;
 			if (now <= tr->deadline)
-				break;
+				continue;
 
 			/*
 			 * The abort sent on an earlier pass is still out, it
@@ -936,17 +931,22 @@ ufshci_req_queue_submit_tracker(struct ufshci_req_queue *req_queue,
 	uint64_t ucd_paddr;
 	uint16_t request_len, response_off, response_len;
 	uint8_t slot_num = tr->slot_num;
-	int timeout;
+	sbintime_t timeout;
 
 	hwq = req_queue->qops.get_hw_queue(req_queue);
 
 	mtx_assert(&hwq->qlock, MA_OWNED);
 
 	if (req->cb_fn == ufshci_completion_poll_cb)
-		timeout = 1;
+		timeout = SBT_1S;
+	else if (req->timeout != 0)
+		timeout = req->timeout;
 	else
-		timeout = ctrlr->timeout_period;
-	tr->deadline = getsbinuptime() + timeout * SBT_1S;
+		timeout = ctrlr->timeout_period * SBT_1S;
+	if (timeout == SBT_MAX)
+		tr->deadline = SBT_MAX;
+	else
+		tr->deadline = getsbinuptime() + timeout;
 	tr->abort_failed = false;
 	if (!hwq->timer_armed && !hwq->watchdog_stopped) {
 		hwq->timer_armed = true;

@@ -7,7 +7,7 @@
 .\"
 .\" Author: Jaeyoon Choi <j_yoon.choi@samsung.com>
 .\"
-.Dd October 23, 2026
+.Dd December 23, 2026
 .Dt UFSHCI 4
 .Os
 .Sh NAME
@@ -71,8 +71,9 @@ value in loader.conf(5):
 .Pp
 .Dl Va hw.ufshci.min_cpus_per_ioq=X
 .Pp
-To change the I/O command timeout value (in seconds), set the following tunable
-value in loader.conf(5):
+To change the timeout value (in seconds) of task management requests and of
+SCSI commands that do not set their own, set the following tunable value in
+loader.conf(5):
 .Pp
 .Dl Va hw.ufshci.timeout_period=X
 .Pp
@@ -103,7 +104,13 @@ nodes are currently implemented:
 .It Va dev.ufshci.0.num_cmds
 (R) Total number of commands issued by the controller.
 .It Va dev.ufshci.0.timeout_period
-(RW) Configured timeout period (in seconds).
+(RW) Timeout period (in seconds) of task management requests and of SCSI
+commands that do not set their own.
+Disk I/O through
+.Xr da 4
+uses
+.Va kern.cam.da.default_timeout
+instead.
 .It Va dev.ufshci.0.cap
 (R) Host controller capabilities register value.
 .It Va dev.ufshci.0.num_io_queues
@@ -197,6 +204,7 @@ This is a debug aid.
 .El
 .Sh SEE ALSO
 .Xr cam 4 ,
+.Xr da 4 ,
 .Xr pci 4 ,
 .Xr disk 9
 .Sh HISTORY
