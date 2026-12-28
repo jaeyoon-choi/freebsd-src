@@ -267,12 +267,15 @@ ufshci_req_queue_cmd_desc_construct(struct ufshci_hw_queue *hwq)
 	/*
 	 * Allocate physical memory for PRDT
 	 * Note: UFSHCI PRDT format is restricted to 8-byte alignment.
+	 * Contiguous pages share one entry. The segment count still covers
+	 * a buffer with no contiguous pages.
 	 */
 	error = bus_dma_tag_create(bus_get_dma_tag(ctrlr->dev), 8,
-	    ctrlr->page_size, BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR, NULL,
-	    NULL, payload_allocsz,
-	    howmany(payload_allocsz, ctrlr->page_size) + 1, ctrlr->page_size,
-	    0, NULL, NULL, &hwq->dma_tag_payload);
+	    (bus_addr_t)BUS_SPACE_MAXADDR_32BIT + 1, BUS_SPACE_MAXADDR,
+	    BUS_SPACE_MAXADDR, NULL, NULL, payload_allocsz,
+	    howmany(payload_allocsz, ctrlr->page_size) + 1,
+	    UFSHCI_MAX_PRDT_ENTRY_SIZE, 0, NULL, NULL,
+	    &hwq->dma_tag_payload);
 	if (error != 0) {
 		ufshci_printf(ctrlr, "request prdt tag create failed %d\n",
 		    error);

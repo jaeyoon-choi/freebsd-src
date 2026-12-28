@@ -244,6 +244,9 @@ _Static_assert(sizeof(struct ufshci_utp_xfer_req_desc) == 32,
  */
 #define UFSHCI_MAX_PRDT_ENTRY_COUNT (256 + 1)
 
+/* The largest data block that one PRDT entry can describe */
+#define UFSHCI_MAX_PRDT_ENTRY_SIZE (256 * 1024)
+
 /* UFSHCI spec 4.1, section 6.1.2 "UTP Command Descriptor" */
 struct ufshci_prdt_entry {
 	/* dword 0 */
