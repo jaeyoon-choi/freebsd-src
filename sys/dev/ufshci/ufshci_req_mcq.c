@@ -555,14 +555,15 @@ ufshci_req_mcq_enable_hwq(struct ufshci_controller *ctrlr,
 	}
 
 	/*
-	 * Start the driver state where the pointers now are. QEMU ignores
-	 * SQHP writes, so move its SQ tail onto the head here, which it
-	 * accepts only once the SQ is on.
+	 * QEMU ignores SQHP writes and takes SQTP only once the SQ is on, so
+	 * move the tail onto the head here. Skip a write that changes nothing,
+	 * because it resets a Snapdragon X2 machine.
 	 */
 	hwq->sq_head = hwq->sq_tail =
 	    ufshci_req_mcq_sq_slot(hwq, ufshci_hwq_read_4(hwq, sqdao, sqhp));
-	ufshci_hwq_write_4(hwq, sqdao, sqtp,
-	    ufshci_req_mcq_sq_off(hwq->sq_tail));
+	sq_off = ufshci_req_mcq_sq_off(hwq->sq_tail);
+	if (ufshci_hwq_read_4(hwq, sqdao, sqtp) != sq_off)
+		ufshci_hwq_write_4(hwq, sqdao, sqtp, sq_off);
 
 	/* Move CQHP onto CQTP so the CQ starts empty. */
 	hwq->cq_head =
