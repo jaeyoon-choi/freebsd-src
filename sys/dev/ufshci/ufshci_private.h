@@ -385,6 +385,9 @@ struct ufshci_controller {
 	uint32_t ref_clk;
 	uint32_t hs_series;
 
+	/* MCQ runtime register base to program, 0 if the controller sets it. */
+	uint32_t mcq_runtime_base;
+
 	struct cam_sim *ufshci_sim;
 	struct cam_path *ufshci_path;
 
@@ -652,7 +655,7 @@ bool ufshci_req_sdb_process_cpl(struct ufshci_hw_queue *hwq);
 int ufshci_req_sdb_get_inflight_io(struct ufshci_controller *ctrlr);
 
 /* Request Multi-Circular Queue */
-int ufshci_req_mcq_check_layout(struct ufshci_controller *ctrlr,
+int ufshci_req_mcq_setup_layout(struct ufshci_controller *ctrlr,
     uint32_t num_q);
 int ufshci_req_mcq_construct(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue, uint32_t num_entries,

@@ -516,8 +516,8 @@ _Static_assert(sizeof(struct ufshci_mcq_qcfg_regs) == UFSHCI_MCQ_QCFG_SIZE,
 
 /*
  * UFSHCI 4.1, section 5.9.6, "MCQ Operation and Runtime Registers"
- * Each bank starts at the offset that the controller reports in the
- * configuration register of the same name.
+ * Each bank starts at the offset in the configuration register of the same
+ * name. The controller or the host sets that offset.
  */
 struct ufshci_mcq_sqdao_regs {
 	uint32_t sqhp;	/* 00h */

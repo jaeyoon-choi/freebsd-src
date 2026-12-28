@@ -319,13 +319,41 @@ ufshci_req_mcq_read_runtime_offset(struct ufshci_controller *ctrlr,
 	    sizeof(struct ufshci_mcq_##bank##_regs))
 
 /*
- * Check where the controller puts the queue registers before anything
- * is written through them. The driver does not program the runtime
- * offsets, so they must already be valid after a controller reset.
- * Select MCQ in CONFIG.QT first, as the offsets need not be valid before.
+ * Program the runtime offsets on a controller that leaves them to the
+ * host. Each queue takes 100h bytes and each bank 40h. Snapdragon X2
+ * answers only with the banks in this order.
+ */
+static void
+ufshci_req_mcq_set_runtime_offsets(struct ufshci_controller *ctrlr,
+    uint8_t qcfgptr, uint32_t num_q)
+{
+	uint32_t base, qcfg, qid;
+
+	for (qid = 0; qid < num_q; qid++) {
+		qcfg = UFSHCI_MCQ_QCFG(qcfgptr, qid);
+		base = ctrlr->mcq_runtime_base + qid * 0x100;
+
+		ufshci_mmio_write_4_off(ctrlr,
+		    qcfg + offsetof(struct ufshci_mcq_qcfg_regs, sqdao), base);
+		ufshci_mmio_write_4_off(ctrlr,
+		    qcfg + offsetof(struct ufshci_mcq_qcfg_regs, sqisao),
+		    base + 0x40);
+		ufshci_mmio_write_4_off(ctrlr,
+		    qcfg + offsetof(struct ufshci_mcq_qcfg_regs, cqdao),
+		    base + 0x80);
+		ufshci_mmio_write_4_off(ctrlr,
+		    qcfg + offsetof(struct ufshci_mcq_qcfg_regs, cqisao),
+		    base + 0xc0);
+	}
+}
+
+/*
+ * Set up and check where the queue registers are. The runtime offsets come
+ * from the controller or from the device table. Select MCQ in CONFIG.QT
+ * first, as the offsets need not be valid before.
  */
 int
-ufshci_req_mcq_check_layout(struct ufshci_controller *ctrlr, uint32_t num_q)
+ufshci_req_mcq_setup_layout(struct ufshci_controller *ctrlr, uint32_t num_q)
 {
 	uint32_t qcfg, qid;
 	uint8_t qcfgptr;
@@ -350,6 +378,10 @@ ufshci_req_mcq_check_layout(struct ufshci_controller *ctrlr, uint32_t num_q)
 		    "window\n", qcfgptr);
 		return (ENXIO);
 	}
+
+	/* The queue config registers fit the window, so write the offsets. */
+	if (ctrlr->mcq_runtime_base != 0)
+		ufshci_req_mcq_set_runtime_offsets(ctrlr, qcfgptr, num_q);
 
 	for (qid = 0; qid < num_q; qid++) {
 		qcfg = UFSHCI_MCQ_QCFG(qcfgptr, qid);
@@ -490,7 +522,7 @@ ufshci_req_mcq_enable_hwq(struct ufshci_controller *ctrlr,
 	    UFSHCIF(UFSHCI_SQATTR_REG_SIZE, size);
 	ufshci_hwq_write_4(hwq, qcfg, sqattr, sqattr);
 
-	/* The controller reports where its runtime registers live. */
+	/* Look up the runtime registers of this queue. */
 	sqdao = UFSHCI_MCQ_RUNTIME_OFFSET(ctrlr, hwq->qcfg, sqdao);
 	sqisao = UFSHCI_MCQ_RUNTIME_OFFSET(ctrlr, hwq->qcfg, sqisao);
 	cqdao = UFSHCI_MCQ_RUNTIME_OFFSET(ctrlr, hwq->qcfg, cqdao);
@@ -606,7 +638,7 @@ ufshci_req_mcq_enable(struct ufshci_controller *ctrlr,
 	ufshci_mmio_write_4(ctrlr, mcqconfig, mcqconfig);
 
 	/* A bad layout would send the bank writes to other registers. */
-	error = ufshci_req_mcq_check_layout(ctrlr, req_queue->num_q);
+	error = ufshci_req_mcq_setup_layout(ctrlr, req_queue->num_q);
 	if (error != 0)
 		goto fail;
 

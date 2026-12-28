@@ -49,6 +49,7 @@ static struct ufshci_acpi_device {
 	uint32_t ref_clk;
 	uint32_t hs_series;
 	uint32_t quirks;
+	uint32_t mcq_runtime_base;
 } ufshci_acpi_devices[] = {
 	/*
 	 * The SoC feeds the device 38.4 MHz from its CXO. The firmware
@@ -56,12 +57,17 @@ static struct ufshci_acpi_device {
 	 *
 	 * The firmware calibrates the PHY for Rate-A. A Rate-B link
 	 * comes up dead at every gear.
+	 *
+	 * Snapdragon X2 uses the same ID and adds MCQ. Its runtime
+	 * registers answer only at 21000h-22FFFh, as measured on the
+	 * Surface Laptop 13in 2nd Edition.
 	 */
-	{ "QCOM24A5", "Qualcomm Snapdragon X Elite UFS Host Controller",
+	{ "QCOM24A5", "Qualcomm Snapdragon X/X2 UFS Host Controller",
 	    UFSHCI_REF_CLK_38_4MHz, UFSHCI_HS_SERIES_A,
 	    UFSHCI_QUIRK_REINIT_AFTER_MAX_GEAR_SWITCH |
-			UFSHCI_QUIRK_BROKEN_LSDBS_CAP },
-	{ 0x00000000, NULL, 0, 0, 0 }
+			UFSHCI_QUIRK_BROKEN_LSDBS_CAP,
+	    0x21000 },
+	{ 0x00000000, NULL, 0, 0, 0, 0 }
 };
 
 static char *ufshci_acpi_ids[] = { "QCOM24A5", NULL };
@@ -100,6 +106,7 @@ ufshci_acpi_probe(device_t dev)
 		ctrlr->quirks = acpi_dev->quirks;
 		ctrlr->ref_clk = acpi_dev->ref_clk;
 		ctrlr->hs_series = acpi_dev->hs_series;
+		ctrlr->mcq_runtime_base = acpi_dev->mcq_runtime_base;
 	}
 
 	if (acpi_dev->desc) {
