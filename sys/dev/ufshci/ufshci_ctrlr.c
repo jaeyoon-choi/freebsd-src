@@ -758,18 +758,21 @@ ufshci_ctrlr_poll(struct ufshci_controller *ctrlr)
 	if (is & UFSHCIM(UFSHCI_IS_REG_UTMRCS)) {
 		ufshci_mmio_write_4(ctrlr, is, UFSHCIM(UFSHCI_IS_REG_UTMRCS));
 		ufshci_req_queue_process_completions(
-		    &ctrlr->task_mgmt_req_queue);
+		    &ctrlr->task_mgmt_req_queue, false);
 	}
 	/* UTP Transfer Request Completion Status */
 	if (is & UFSHCIM(UFSHCI_IS_REG_UTRCS)) {
 		ufshci_mmio_write_4(ctrlr, is, UFSHCIM(UFSHCI_IS_REG_UTRCS));
 		ufshci_req_queue_process_completions(
-		    &ctrlr->transfer_req_queue);
+		    &ctrlr->transfer_req_queue, false);
 	}
 	/*
 	 * MCQ SQ and CQ Event Status. A queue can get a new event after its
 	 * turn, and an edge-triggered interrupt such as MSI does not fire
 	 * again for it. Scan again while the bits stay set.
+	 *
+	 * The first scan skips the idle queues. A queue that just went idle
+	 * can still hold its bit, so later scans take them all.
 	 */
 	for (i = 0; i < UFSHCI_MCQ_EVENT_SCANS; i++) {
 		mcq_events = is & (UFSHCIM(UFSHCI_IS_REG_SQES) |
@@ -782,7 +785,7 @@ ufshci_ctrlr_poll(struct ufshci_controller *ctrlr)
 			ufshci_req_mcq_clear_sq_events(
 			    &ctrlr->transfer_req_queue);
 		progress |= ufshci_req_queue_process_completions(
-		    &ctrlr->transfer_req_queue);
+		    &ctrlr->transfer_req_queue, i == 0);
 		is = ufshci_mmio_read_4(ctrlr, is);
 	}
 

@@ -596,7 +596,8 @@ void ufshci_ctrlr_cmd_send_scsi_command(struct ufshci_controller *ctrlr,
 /* Request Queue */
 int ufshci_req_queue_cmd_desc_construct(struct ufshci_hw_queue *hwq);
 void ufshci_req_queue_cmd_desc_destroy(struct ufshci_hw_queue *hwq);
-bool ufshci_req_queue_process_completions(struct ufshci_req_queue *req_queue);
+bool ufshci_req_queue_process_completions(struct ufshci_req_queue *req_queue,
+    bool skip_idle);
 int ufshci_utmr_req_queue_construct(struct ufshci_controller *ctrlr);
 int ufshci_utr_req_queue_construct(struct ufshci_controller *ctrlr);
 void ufshci_utmr_req_queue_destroy(struct ufshci_controller *ctrlr);

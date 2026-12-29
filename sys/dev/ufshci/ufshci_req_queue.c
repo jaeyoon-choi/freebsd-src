@@ -649,15 +649,30 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	ufshci_free_request(req);
 }
 
+/*
+ * Complete the finished requests of every hardware queue. A queue with no
+ * request out has nothing to complete, so skip_idle leaves it alone. Its
+ * status bits then stay as they are.
+ */
 bool
-ufshci_req_queue_process_completions(struct ufshci_req_queue *req_queue)
+ufshci_req_queue_process_completions(struct ufshci_req_queue *req_queue,
+    bool skip_idle)
 {
 	struct ufshci_hw_queue *hwq;
 	uint32_t qid;
 	bool done = false;
+	bool idle;
 
 	for (qid = 0; qid < req_queue->num_q; qid++) {
 		hwq = req_queue->qops.get_hw_queue(req_queue, qid);
+
+		if (skip_idle) {
+			mtx_lock(&hwq->qlock);
+			idle = TAILQ_EMPTY(&hwq->outstanding_tr);
+			mtx_unlock(&hwq->qlock);
+			if (idle)
+				continue;
+		}
 
 		mtx_lock(&hwq->recovery_lock);
 		done |= req_queue->qops.process_cpl(hwq);
