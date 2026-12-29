@@ -843,6 +843,8 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 		mtx_unlock(&tr->hwq->qlock);
 		bus_dmamap_sync(tr->hwq->dma_tag_queue, tr->hwq->queuemem_map,
 		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+		/* Only the single doorbell mode sends aborts. */
+		ufshci_req_sdb_load_cpl(tr);
 		ufshci_req_queue_complete_tracker(tr);
 		return;
 	}

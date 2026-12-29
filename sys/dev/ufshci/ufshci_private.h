@@ -631,6 +631,7 @@ void ufshci_req_sdb_utr_clear_cpl_ntf(struct ufshci_controller *ctrlr,
     struct ufshci_tracker *tr);
 bool ufshci_req_sdb_utr_clear_slot(struct ufshci_controller *ctrlr,
     struct ufshci_tracker *tr);
+void ufshci_req_sdb_load_cpl(struct ufshci_tracker *tr);
 bool ufshci_req_sdb_process_cpl(struct ufshci_hw_queue *hwq);
 int ufshci_req_sdb_get_inflight_io(struct ufshci_controller *ctrlr);
 
