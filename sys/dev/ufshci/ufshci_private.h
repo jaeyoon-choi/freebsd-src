@@ -164,8 +164,11 @@ struct ufshci_qops {
 #define UFSHCI_QP(ctrlr, cpu_id) \
 	((cpu_id) * (ctrlr)->num_io_queues / (mp_maxid + 1))
 
-/* Ring entries per MCQ hardware queue. The SQ and CQ rings are 1KiB each. */
-#define UFSHCI_MCQ_ENTRIES 32
+/*
+ * Ring entries per MCQ hardware queue. One entry stays empty to tell a full
+ * ring from an empty one, so a queue holds 64 requests.
+ */
+#define UFSHCI_MCQ_ENTRIES 65
 
 /*
  * The task tag is 8 bits wide. The admin queue uses its slot numbers as
