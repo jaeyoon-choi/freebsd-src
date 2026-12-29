@@ -502,13 +502,21 @@ ufshci_req_sdb_utr_is_completed(struct ufshci_controller *ctrlr,
 }
 
 /*
- * Save the command status of a finished request in its tracker, where
- * ufshci_req_queue_complete_tracker() reads it.
+ * Sync what the controller wrote for a finished request, and save the
+ * command status in the tracker. Call this only after is_completed()
+ * read the completion from a register, or the CPU may use older data.
  */
 void
 ufshci_req_sdb_load_cpl(struct ufshci_tracker *tr)
 {
 	struct ufshci_hw_queue *hwq = tr->hwq;
+
+	/* A sync between the reads of status and response is slow on arm64. */
+	bus_dmamap_sync(hwq->dma_tag_queue, hwq->queuemem_map,
+	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+	if (!tr->req_queue->is_task_mgmt)
+		bus_dmamap_sync(hwq->dma_tag_ucd, hwq->ucdmem_map,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
 	if (tr->req_queue->is_task_mgmt)
 		tr->ocs = hwq->utmrd[tr->slot_num].overall_command_status;
@@ -527,9 +535,6 @@ ufshci_req_sdb_process_cpl(struct ufshci_hw_queue *hwq)
 	mtx_assert(&hwq->recovery_lock, MA_OWNED);
 
 	hwq->num_intr_handler_calls++;
-
-	bus_dmamap_sync(hwq->dma_tag_queue, hwq->queuemem_map,
-	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 
 	for (slot = 0; slot < hwq->num_trackers; slot++) {
 		bool completed;

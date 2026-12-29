@@ -549,16 +549,15 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 
 	mtx_assert(&hwq->qlock, MA_NOTOWNED);
 
-	/* Copy the response from the Request Descriptor or UTP Command
-	 * Descriptor. */
+	/*
+	 * Copy the response from the Request Descriptor or UTP Command
+	 * Descriptor. The caller has synced it, or wrote it itself.
+	 */
 	cpl.size = tr->response_size;
 	if (req_queue->is_task_mgmt) {
 		memcpy(&cpl.response_upiu,
 		    (void *)hwq->utmrd[tr->slot_num].response_upiu, cpl.size);
 	} else {
-		bus_dmamap_sync(hwq->dma_tag_ucd, hwq->ucdmem_map,
-		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
-
 		memcpy(&cpl.response_upiu, (void *)tr->ucd->response_upiu,
 		    cpl.size);
 	}
@@ -841,8 +840,6 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 	if (tr->req_queue->qops.is_completed(tr->hwq->ctrlr, tr->slot_num)) {
 		tr->slot_state = UFSHCI_SLOT_STATE_COMPLETING;
 		mtx_unlock(&tr->hwq->qlock);
-		bus_dmamap_sync(tr->hwq->dma_tag_queue, tr->hwq->queuemem_map,
-		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 		/* Only the single doorbell mode sends aborts. */
 		ufshci_req_sdb_load_cpl(tr);
 		ufshci_req_queue_complete_tracker(tr);
