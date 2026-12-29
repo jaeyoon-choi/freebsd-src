@@ -455,6 +455,17 @@ ufshci_req_queue_complete_aborted_hwq(struct ufshci_hw_queue *hwq)
 	mtx_unlock(&hwq->qlock);
 }
 
+/*
+ * The MCQ I/O queues share one set of task tags. Every other queue uses
+ * the slot number as the tag.
+ */
+static bool
+ufshci_req_queue_shares_tags(struct ufshci_hw_queue *hwq)
+{
+	return (hwq->req_queue->queue_mode == UFSHCI_Q_MODE_MCQ &&
+	    hwq->id != UFSHCI_MCQ_ADMIN_Q);
+}
+
 static void
 ufshci_req_queue_fail_hwq(struct ufshci_hw_queue *hwq)
 {
@@ -499,6 +510,9 @@ ufshci_req_queue_fail_hwq(struct ufshci_hw_queue *hwq)
 	while ((req = STAILQ_FIRST(&hwq->queued_req)) != NULL) {
 		STAILQ_REMOVE_HEAD(&hwq->queued_req, stailq);
 		mtx_unlock(&hwq->qlock);
+		if (ufshci_req_queue_shares_tags(hwq))
+			ufshci_req_mcq_free_tag(hwq->req_queue,
+			    req->request_upiu.header.task_tag);
 		ufshci_req_queue_manual_complete_request(req,
 		    UFSHCI_DESC_ABORTED,
 		    UFSHCI_RESPONSE_CODE_GENERAL_FAILURE);
@@ -519,6 +533,9 @@ ufshci_req_queue_free_tracker(struct ufshci_hw_queue *hwq,
 	struct ufshci_controller *ctrlr = hwq->ctrlr;
 
 	mtx_assert(&hwq->qlock, MA_OWNED);
+
+	if (ufshci_req_queue_shares_tags(hwq))
+		ufshci_req_mcq_free_tag(hwq->req_queue, tr->task_tag);
 
 	tr->slot_state = UFSHCI_SLOT_STATE_FREE;
 	TAILQ_INSERT_HEAD(&hwq->free_tr, tr, tailq);
@@ -1227,8 +1244,14 @@ _ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
 	KASSERT(!tr->abort_pending, ("slot %u still has an abort out",
 	    tr->slot_num));
 
-	/* Set the task_tag value to slot_num for traceability. */
-	req->request_upiu.header.task_tag = tr->slot_num;
+	/*
+	 * An abort names its target by task tag, so the tag must be unique
+	 * across every hardware queue. A request on a queue that shares tags
+	 * already has one.
+	 */
+	if (!ufshci_req_queue_shares_tags(hwq))
+		req->request_upiu.header.task_tag = tr->slot_num;
+	tr->task_tag = req->request_upiu.header.task_tag;
 
 	tr->slot_state = UFSHCI_SLOT_STATE_RESERVED;
 	tr->response_size = req->response_size;
@@ -1293,13 +1316,31 @@ ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
 {
 	struct ufshci_hw_queue *hwq;
 	uint32_t error;
+	bool shared_tag;
 
 	hwq = ufshci_req_queue_select_hwq(req_queue, req);
 	KASSERT(hwq, ("There is no HW queue allocated."));
 
+	/*
+	 * Take the shared tag before the request can be held back for a
+	 * reset. The held I/O then goes out without waiting for a tag.
+	 */
+	shared_tag = ufshci_req_queue_shares_tags(hwq);
+	if (shared_tag) {
+		error = ufshci_req_mcq_alloc_tag(req_queue,
+		    &req->request_upiu.header.task_tag);
+		if (error != 0)
+			return (error);
+	}
+
 	mtx_lock(&hwq->qlock);
 	error = _ufshci_req_queue_submit_request(req_queue, req, hwq);
 	mtx_unlock(&hwq->qlock);
+
+	/* On success the request may be gone already, so do not read it. */
+	if (error != 0 && shared_tag)
+		ufshci_req_mcq_free_tag(req_queue,
+		    req->request_upiu.header.task_tag);
 
 	return (error);
 }

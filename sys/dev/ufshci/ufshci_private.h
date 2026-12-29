@@ -18,6 +18,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bio.h>
+#include <sys/bitstring.h>
 #include <sys/bus.h>
 #include <sys/counter.h>
 #include <sys/kernel.h>
@@ -95,6 +96,7 @@ struct ufshci_tracker {
 	struct ufshci_req_queue *req_queue;
 	struct ufshci_hw_queue *hwq;
 	uint8_t slot_num;
+	uint8_t task_tag; /* Tag of the request that holds this slot. */
 	enum ufshci_slot_state slot_state;
 	/* Overall command status of the completed request. */
 	uint8_t ocs;
@@ -162,12 +164,14 @@ struct ufshci_qops {
 #define UFSHCI_QP(ctrlr, cpu_id) \
 	((cpu_id) * (ctrlr)->num_io_queues / (mp_maxid + 1))
 
-/*
- * Ring entries per MCQ hardware queue. The SQ and CQ rings are 1KiB
- * each. Each queue uses its own range of the 8-bit task tag, so 32
- * entries allow eight queues: the admin queue and seven I/O queues.
- */
+/* Ring entries per MCQ hardware queue. The SQ and CQ rings are 1KiB each. */
 #define UFSHCI_MCQ_ENTRIES 32
+
+/*
+ * The task tag is 8 bits wide. The admin queue uses its slot numbers as
+ * tags, and the I/O queues share the tags above those.
+ */
+#define UFSHCI_MCQ_TAGS 256
 
 enum ufshci_recovery {
 	RECOVERY_NONE = 0, /* Normal operations */
@@ -277,6 +281,12 @@ struct ufshci_req_queue {
 	uint32_t num_entries;
 	uint32_t num_trackers;
 
+	/*
+	 * MCQ mode: the task tags in use. The I/O queues share them, so
+	 * they have their own lock, taken last (qlock -> tag_lock).
+	 */
+	struct mtx tag_lock;
+	bitstr_t bit_decl(tag_map, UFSHCI_MCQ_TAGS);
 };
 
 enum ufshci_dev_pwr {
@@ -649,6 +659,8 @@ int ufshci_req_mcq_enable(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
 void ufshci_req_mcq_disable(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
+int ufshci_req_mcq_alloc_tag(struct ufshci_req_queue *req_queue, uint8_t *tag);
+void ufshci_req_mcq_free_tag(struct ufshci_req_queue *req_queue, uint8_t tag);
 
 /* UIC Command */
 int ufshci_uic_power_mode_ready(struct ufshci_controller *ctrlr);

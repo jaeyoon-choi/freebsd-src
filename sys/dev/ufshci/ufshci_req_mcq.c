@@ -59,6 +59,10 @@ ufshci_req_mcq_construct(struct ufshci_controller *ctrlr,
 	/* Destroy walks every queue and skips the ones not reached. */
 	req_queue->num_q = num_q;
 
+	/* The admin queue owns the low tags, so keep them out of the pool. */
+	mtx_init(&req_queue->tag_lock, "ufshci mcq tag lock", NULL, MTX_DEF);
+	bit_nset(req_queue->tag_map, 0, UFSHCI_MCQ_ENTRIES - 1);
+
 	qcfgptr = UFSHCIV(UFSHCI_MCQCAP_REG_QCFGPTR, ctrlr->mcqcap);
 	for (qid = 0; qid < req_queue->num_q; qid++) {
 		hwq = &req_queue->hwq[qid];
@@ -239,9 +243,43 @@ ufshci_req_mcq_destroy(struct ufshci_controller *ctrlr,
 		mtx_destroy(&hwq->qlock);
 	}
 
+	mtx_destroy(&req_queue->tag_lock);
+
 	free(req_queue->hwq, M_UFSHCI);
 	req_queue->hwq = NULL;
 	req_queue->num_q = 0;
+}
+
+/* Take a task tag for an I/O request. */
+int
+ufshci_req_mcq_alloc_tag(struct ufshci_req_queue *req_queue, uint8_t *tag)
+{
+	int bit;
+
+	mtx_lock(&req_queue->tag_lock);
+	bit_ffc(req_queue->tag_map, UFSHCI_MCQ_TAGS, &bit);
+	if (bit >= 0)
+		bit_set(req_queue->tag_map, bit);
+	mtx_unlock(&req_queue->tag_lock);
+
+	if (bit < 0)
+		return (EBUSY);
+	*tag = bit;
+
+	return (0);
+}
+
+void
+ufshci_req_mcq_free_tag(struct ufshci_req_queue *req_queue, uint8_t tag)
+{
+	KASSERT(tag >= UFSHCI_MCQ_ENTRIES,
+	    ("task tag %u belongs to the admin queue", tag));
+
+	mtx_lock(&req_queue->tag_lock);
+	KASSERT(bit_test(req_queue->tag_map, tag),
+	    ("task tag %u is already free", tag));
+	bit_clear(req_queue->tag_map, tag);
+	mtx_unlock(&req_queue->tag_lock);
 }
 
 struct ufshci_hw_queue *
