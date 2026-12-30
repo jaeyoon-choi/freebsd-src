@@ -855,7 +855,20 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 	struct ufshci_tracker *tr = arg;
 	uint32_t output_param1;
 	uint8_t task_tag;
-	bool busy = false;
+	bool aborted;
+
+	/* The service response means nothing if the abort itself failed. */
+	output_param1 = be32toh(
+	    status->response_upiu.task_mgmt_response_upiu.output_param1);
+	aborted = !error &&
+	    (output_param1 ==
+		UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_COMPLETE ||
+	    output_param1 ==
+		UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_SUCCEEDED);
+
+	/* On success the request completes here, and its slot waits below. */
+	if (tr->req_queue->qops.finish_abort != NULL)
+		tr->req_queue->qops.finish_abort(tr, aborted);
 
 	/*
 	 * We still need to check the active tracker array, to cover race where
@@ -893,23 +906,17 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 	 * The controller may have completed the request just before the
 	 * abort reached the device. Complete it with its own status.
 	 */
-	if (tr->req_queue->qops.is_completed(tr->hwq->ctrlr, tr->slot_num)) {
+	if (tr->req_queue->qops.is_completed != NULL &&
+	    tr->req_queue->qops.is_completed(tr->hwq->ctrlr, tr->slot_num)) {
 		tr->slot_state = UFSHCI_SLOT_STATE_COMPLETING;
 		mtx_unlock(&tr->hwq->qlock);
-		/* Only the single doorbell mode sends aborts. */
+		/* Only the single doorbell mode has is_completed. */
 		ufshci_req_sdb_load_cpl(tr);
 		ufshci_req_queue_complete_tracker(tr);
 		return;
 	}
 
-	/* The service response means nothing if the abort itself failed. */
-	output_param1 = be32toh(
-	    status->response_upiu.task_mgmt_response_upiu.output_param1);
-	if (!error &&
-	    (output_param1 ==
-		UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_COMPLETE ||
-	    output_param1 ==
-		UFSHCI_TASK_MGMT_SERVICE_RESPONSE_FUNCTION_SUCCEEDED)) {
+	if (aborted) {
 		/*
 		 * The device dropped the request, so the controller will
 		 * never complete it and keeps its doorbell bit set. Clear
@@ -930,7 +937,6 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 			    UFSHCI_RESPONSE_CODE_GENERAL_FAILURE);
 			return;
 		}
-		busy = true;
 	}
 
 	/*
@@ -955,7 +961,7 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 		return;
 	}
 
-	if (busy)
+	if (aborted)
 		ufshci_printf(tr->hwq->ctrlr, "could not clear task %u after "
 		    "its abort, resetting the controller\n", task_tag);
 	else
@@ -1075,7 +1081,9 @@ ufshci_req_queue_timeout(void *arg)
 			 */
 			if (ctrlr->enable_aborts &&
 			    !hwq->req_queue->is_task_mgmt &&
-			    tr->req->cb_fn != ufshci_abort_complete) {
+			    tr->req->cb_fn != ufshci_abort_complete &&
+			    (hwq->req_queue->qops.start_abort == NULL ||
+			    hwq->req_queue->qops.start_abort(tr))) {
 				/*
 				 * Step 1. Timeout expired, abort the task.
 				 *

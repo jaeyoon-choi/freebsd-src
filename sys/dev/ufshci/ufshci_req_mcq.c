@@ -436,6 +436,16 @@ ufshci_req_mcq_cq_off(uint32_t slot)
 #define UFSHCI_MCQ_RING_OFF_TIMEOUT_US 10000
 
 /*
+ * How long an abort waits for each step of the controller. The UFSHCI
+ * specification gives no limit. Under heavy writes, the SQ of a Snapdragon
+ * X2 took up to about 100 ms to stop.
+ */
+#define UFSHCI_MCQ_ABORT_TIMEOUT_US    100000
+
+/* How long an abort waits for a late response before the cleanup. */
+#define UFSHCI_MCQ_ABORT_SETTLE_US     1000
+
+/*
  * The SQ event the driver enables. The other events report a fetch, a stop
  * or a cleanup, and the driver needs no interrupt for those.
  */
@@ -606,6 +616,7 @@ ufshci_req_mcq_enable_hwq(struct ufshci_controller *ctrlr,
 	KASSERT(!ctrlr->is_failed, ("Enabling a failed hwq\n"));
 
 	/* The queue is up and takes requests again. */
+	hwq->num_aborts = 0;
 	hwq->recovery_state = RECOVERY_NONE;
 
 out:
@@ -820,6 +831,10 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 		 */
 		mtx_lock(&hwq->qlock);
 		completed = tr->slot_state == UFSHCI_SLOT_STATE_SCHEDULED;
+		/* Without an abort, the device still runs the request. */
+		if (cqe->overall_command_status == UFSHCI_DESC_ABORTED &&
+		    !tr->abort_pending)
+			completed = false;
 		if (completed)
 			tr->slot_state = UFSHCI_SLOT_STATE_COMPLETING;
 		mtx_unlock(&hwq->qlock);
@@ -827,6 +842,12 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 		if (completed) {
 			/* The entry goes back below, so read it now. */
 			tr->ocs = cqe->overall_command_status;
+			/* The SIM requeues ABORTED for free. Take a retry. */
+			if (tr->ocs == UFSHCI_DESC_ABORTED) {
+				tr->ocs = UFSHCI_DESC_INVALID;
+				ufshci_printf(ctrlr, "aborted task %u\n",
+				    tr->task_tag);
+			}
 			KASSERT(ndone < nitems(done_tr),
 			    ("more completions than trackers"));
 			done_tr[ndone++] = tr;
@@ -867,6 +888,117 @@ ufshci_req_mcq_clear_sq_events(struct ufshci_req_queue *req_queue)
 		    "queue %u submission queue event 0x%x\n", hwq->id, sqis);
 		ufshci_hwq_write_4(hwq, sqisao, sqis, sqis);
 	}
+}
+
+/* Send a run time command to the SQ, and wait for the status it sets. */
+static bool
+ufshci_req_mcq_sq_cmd(struct ufshci_hw_queue *hwq, uint32_t cmd,
+    uint32_t mask, uint32_t status)
+{
+	int timeout;
+
+	ufshci_hwq_write_4(hwq, sqdao, sqrtc, cmd);
+	for (timeout = UFSHCI_MCQ_ABORT_TIMEOUT_US / 10; timeout > 0;
+	    timeout--) {
+		if ((ufshci_hwq_read_4(hwq, sqdao, sqrts) & mask) == status)
+			return (true);
+		DELAY(10);
+	}
+
+	return (false);
+}
+
+/* Process completions until the request is done or the time is up. */
+static bool
+ufshci_req_mcq_wait_done(struct ufshci_tracker *tr, int timeout_us)
+{
+	struct ufshci_hw_queue *hwq = tr->hwq;
+	bool scheduled;
+
+	for (; timeout_us > 0; timeout_us -= 100) {
+		ufshci_req_mcq_process_cpl(hwq);
+
+		mtx_lock(&hwq->qlock);
+		scheduled = tr->slot_state == UFSHCI_SLOT_STATE_SCHEDULED;
+		mtx_unlock(&hwq->qlock);
+		if (!scheduled)
+			return (true);
+		DELAY(100);
+	}
+
+	return (false);
+}
+
+/*
+ * Stop the SQ before the abort of a request goes to the device, as the
+ * UFSHCI specification asks. Return false if the request cannot be aborted.
+ * The caller then resets the controller.
+ */
+bool
+ufshci_req_mcq_start_abort(struct ufshci_tracker *tr)
+{
+	struct ufshci_hw_queue *hwq = tr->hwq;
+	const uint32_t stop = UFSHCIM(UFSHCI_SQRTC_REG_STOP);
+	const uint32_t stopped = UFSHCIM(UFSHCI_SQRTS_REG_STS);
+
+	mtx_assert(&hwq->recovery_lock, MA_OWNED);
+
+	/* Abort Task works on SCSI commands only. */
+	if (hwq->id == UFSHCI_MCQ_ADMIN_Q)
+		return (false);
+
+	/* Another abort may have stopped the SQ already. */
+	if (hwq->num_aborts == 0 &&
+	    !ufshci_req_mcq_sq_cmd(hwq, stop, stopped, stopped))
+		return (false);
+
+	hwq->num_aborts++;
+	return (true);
+}
+
+/*
+ * The device answered the abort. Make the controller drop the request too.
+ * It then posts a CQ entry, and only that entry completes the request. If
+ * none comes, the caller resets the controller.
+ */
+void
+ufshci_req_mcq_finish_abort(struct ufshci_tracker *tr, bool aborted)
+{
+	struct ufshci_hw_queue *hwq = tr->hwq;
+	const struct ufshci_upiu_header *header =
+	    (const struct ufshci_upiu_header *)tr->ucd->command_upiu;
+	const uint32_t stop = UFSHCIM(UFSHCI_SQRTC_REG_STOP);
+	const uint32_t cleanup = UFSHCIM(UFSHCI_SQRTC_REG_ICU);
+	const uint32_t stopped = UFSHCIM(UFSHCI_SQRTS_REG_STS);
+	const uint32_t cleaned = UFSHCIM(UFSHCI_SQRTS_REG_CUS);
+
+	mtx_lock(&hwq->recovery_lock);
+
+	/* A reset takes the request, and starts the SQ again. */
+	if (hwq->recovery_state != RECOVERY_NONE)
+		goto out;
+
+	/*
+	 * The response may still be on its way. A cleanup at that moment made
+	 * a Snapdragon X2 drop another request, so wait for it first.
+	 */
+	if (aborted &&
+	    !ufshci_req_mcq_wait_done(tr, UFSHCI_MCQ_ABORT_SETTLE_US)) {
+		ufshci_hwq_write_4(hwq, sqdao, sqcti,
+		    UFSHCIF(UFSHCI_SQCTI_REG_LUN, header->lun) |
+		    UFSHCIF(UFSHCI_SQCTI_REG_TASKTAG, tr->task_tag));
+		ufshci_req_mcq_sq_cmd(hwq, stop | cleanup, cleaned, cleaned);
+	}
+
+	/* The last abort starts the SQ again. A reset clears the count. */
+	if (hwq->num_aborts != 0 && --hwq->num_aborts == 0)
+		ufshci_req_mcq_sq_cmd(hwq, 0, stopped, 0);
+
+	/* Wait for the CQ entry. */
+	ufshci_req_mcq_wait_done(tr, UFSHCI_MCQ_ABORT_TIMEOUT_US);
+
+out:
+	mtx_unlock(&hwq->recovery_lock);
 }
 
 void

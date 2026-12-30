@@ -153,6 +153,8 @@ struct ufshci_qops {
 	bool (*clear_slot)(struct ufshci_controller *ctrlr,
 	    struct ufshci_tracker *tr);
 	bool (*process_cpl)(struct ufshci_hw_queue *hwq);
+	bool (*start_abort)(struct ufshci_tracker *tr);
+	void (*finish_abort)(struct ufshci_tracker *tr, bool aborted);
 	int (*get_inflight_io)(struct ufshci_controller *ctrlr);
 };
 
@@ -251,6 +253,7 @@ struct ufshci_hw_queue {
 	uint32_t sq_head; /* MCQ mode */
 	uint32_t sq_tail; /* MCQ mode */
 	uint32_t cq_head; /* MCQ mode */
+	uint32_t num_aborts; /* MCQ mode, the SQ is stopped if not 0 */
 
 	int64_t num_cmds;
 	int64_t num_intr_handler_calls;
@@ -682,6 +685,8 @@ void ufshci_req_mcq_clear_cpl_ntf(struct ufshci_controller *ctrlr,
     struct ufshci_tracker *tr);
 bool ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq);
 void ufshci_req_mcq_clear_sq_events(struct ufshci_req_queue *req_queue);
+bool ufshci_req_mcq_start_abort(struct ufshci_tracker *tr);
+void ufshci_req_mcq_finish_abort(struct ufshci_tracker *tr, bool aborted);
 
 /* UIC Command */
 int ufshci_uic_power_mode_ready(struct ufshci_controller *ctrlr);
