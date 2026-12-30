@@ -859,7 +859,8 @@ ufshci_req_mcq_process_cpl(struct ufshci_hw_queue *hwq)
 	    ufshci_req_mcq_cq_off(hwq->cq_head));
 
 	for (i = 0; i < ndone; i++)
-		ufshci_req_queue_complete_tracker(done_tr[i]);
+		ufshci_req_queue_complete_tracker(done_tr[i],
+		    /*print_error*/ true);
 
 	return (ndone != 0);
 }

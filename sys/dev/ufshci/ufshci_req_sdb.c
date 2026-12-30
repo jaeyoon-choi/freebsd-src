@@ -559,7 +559,8 @@ ufshci_req_sdb_process_cpl(struct ufshci_hw_queue *hwq)
 		mtx_unlock(&hwq->qlock);
 		if (completed) {
 			ufshci_req_sdb_load_cpl(tr);
-			ufshci_req_queue_complete_tracker(tr);
+			ufshci_req_queue_complete_tracker(tr,
+			    /*print_error*/ true);
 			done = true;
 		}
 	}

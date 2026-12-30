@@ -628,7 +628,8 @@ void ufshci_req_queue_fail(struct ufshci_controller *ctrlr,
     struct ufshci_req_queue *req_queue);
 int ufshci_req_queue_submit_request(struct ufshci_req_queue *req_queue,
     struct ufshci_request *req);
-void ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr);
+void ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr,
+    bool print_error);
 
 /* Request Single Doorbell Queue */
 int ufshci_req_sdb_construct(struct ufshci_controller *ctrlr,

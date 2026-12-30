@@ -346,13 +346,15 @@ ufshci_req_queue_cmd_desc_destroy(struct ufshci_hw_queue *hwq)
 
 static bool
 ufshci_req_queue_response_is_error(struct ufshci_req_queue *req_queue,
-    uint8_t ocs, union ufshci_reponse_upiu *response)
+    uint8_t ocs, union ufshci_reponse_upiu *response, bool print_error)
 {
 	bool is_error = false;
 
 	/* Check request descriptor */
 	if (ocs != UFSHCI_DESC_SUCCESS) {
-		ufshci_printf(req_queue->ctrlr, "Invalid OCS = 0x%x\n", ocs);
+		if (print_error)
+			ufshci_printf(req_queue->ctrlr,
+			    "Invalid OCS = 0x%x\n", ocs);
 		is_error = true;
 	}
 
@@ -363,7 +365,7 @@ ufshci_req_queue_response_is_error(struct ufshci_req_queue *req_queue,
 	 * in that response say what happened, so do not log it.
 	 */
 	if (response->header.response != UFSHCI_RESPONSE_CODE_TARGET_SUCCESS) {
-		if (response->header.trans_code !=
+		if (print_error && response->header.trans_code !=
 		    UFSHCI_UPIU_TRANSACTION_CODE_RESPONSE)
 			ufshci_printf(req_queue->ctrlr,
 			    "Function(0x%x) Invalid response code = 0x%x\n",
@@ -403,7 +405,8 @@ ufshci_req_queue_manual_complete_tracker(struct ufshci_tracker *tr, uint8_t ocs,
 	 */
 	resp_header->task_tag = tr->req->request_upiu.header.task_tag;
 
-	ufshci_req_queue_complete_tracker(tr);
+	/* The caller already logged why, so do not log each request. */
+	ufshci_req_queue_complete_tracker(tr, /*print_error*/ false);
 }
 
 /*
@@ -588,7 +591,7 @@ ufshci_req_queue_fail(struct ufshci_controller *ctrlr __unused,
 }
 
 void
-ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
+ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr, bool print_error)
 {
 	struct ufshci_req_queue *req_queue = tr->req_queue;
 	struct ufshci_hw_queue *hwq = tr->hwq;
@@ -616,7 +619,7 @@ ufshci_req_queue_complete_tracker(struct ufshci_tracker *tr)
 	cpl.ocs = ocs;
 
 	error = ufshci_req_queue_response_is_error(req_queue, ocs,
-	    &cpl.response_upiu);
+	    &cpl.response_upiu, print_error);
 
 	/* Retry for admin commands. A failed controller must not retry. */
 	retriable = req->is_admin && !req_queue->ctrlr->is_failed;
@@ -929,7 +932,7 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 		mtx_unlock(&tr->hwq->qlock);
 		/* Only the single doorbell mode has is_completed. */
 		ufshci_req_sdb_load_cpl(tr);
-		ufshci_req_queue_complete_tracker(tr);
+		ufshci_req_queue_complete_tracker(tr, /*print_error*/ true);
 		return;
 	}
 
