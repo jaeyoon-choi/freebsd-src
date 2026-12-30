@@ -943,6 +943,18 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 	task_tag = tr->req->request_upiu.header.task_tag;
 	mtx_unlock(&tr->hwq->qlock);
 
+	/*
+	 * Perform recovery steps 2-5 under the recovery lock, as the
+	 * watchdog does.
+	 */
+	mtx_lock(&tr->hwq->recovery_lock);
+
+	/* A reset that is already on its way takes this request too. */
+	if (tr->hwq->recovery_state != RECOVERY_NONE) {
+		mtx_unlock(&tr->hwq->recovery_lock);
+		return;
+	}
+
 	if (busy)
 		ufshci_printf(tr->hwq->ctrlr, "could not clear task %u after "
 		    "its abort, resetting the controller\n", task_tag);
@@ -950,11 +962,6 @@ ufshci_abort_complete(void *arg, const struct ufshci_completion *status,
 		ufshci_printf(tr->hwq->ctrlr,
 		    "abort task request failed, resetting the controller\n");
 
-	/*
-	 * Perform recovery steps 2-5 under the recovery lock, as the
-	 * watchdog does.
-	 */
-	mtx_lock(&tr->hwq->recovery_lock);
 	ufshci_req_queue_timeout_recovery(tr->hwq->ctrlr, tr->hwq);
 	mtx_unlock(&tr->hwq->recovery_lock);
 }
